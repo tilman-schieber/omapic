@@ -15,9 +15,9 @@ use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 
-use crate::meta::FaceBox;
+use crate::meta::{FaceBox, ImageMeta};
 use crate::model::ImageId;
-use crate::thumbs;
+use crate::{query, thumbs};
 
 /// Longest edge of a preview decode; larger images are scaled while loading.
 const MAX_EDGE: i32 = 4096;
@@ -32,10 +32,8 @@ pub struct Shot {
     pub path: PathBuf,
     /// Display name (bare filename, or relative subfolder path in multi-folder sessions).
     pub label: String,
-    /// Optional AI metadata summary line (caption · @people · #tags).
-    pub meta_line: String,
-    /// Detected face boxes (normalized `[0, 1]` coordinates).
-    pub faces: Vec<FaceBox>,
+    /// Optional AI metadata (people, tags, caption, face boxes).
+    pub meta: Option<ImageMeta>,
     /// Pending rotation, quarter turns clockwise.
     pub turns: u8,
 }
@@ -56,8 +54,9 @@ pub struct Preview {
     picture: gtk::Picture,
     face_overlay: gtk::DrawingArea,
     caption: gtk::Label,
+    meta_tags: gtk::Label,
+    meta_caption: gtk::Label,
     info: gtk::Label,
-    meta_info: gtk::Label,
     // Secondary (left-hand A) compare pane
     ref_pane: gtk::Box,
     ref_sep: gtk::Separator,
@@ -65,13 +64,15 @@ pub struct Preview {
     ref_picture: gtk::Picture,
     ref_face_overlay: gtk::DrawingArea,
     ref_caption: gtk::Label,
+    ref_meta_tags: gtk::Label,
+    ref_meta_caption: gtk::Label,
     ref_info: gtk::Label,
-    ref_meta_info: gtk::Label,
 
     info_visible: Cell<bool>,
     show_faces: Cell<bool>,
     highlight_people: RefCell<Vec<String>>,
     on_face_click: RefCell<Option<Box<dyn Fn(PathBuf, FaceBox)>>>,
+    on_tag_click: RefCell<Option<Box<dyn Fn(String)>>>,
 
     target: Cell<Option<ImageId>>,
     target_path: RefCell<PathBuf>,
@@ -132,26 +133,34 @@ impl Preview {
                 .ellipsize(gtk::pango::EllipsizeMode::Middle)
                 .css_classes(["caption"])
                 .build();
+            let meta_tags = gtk::Label::builder()
+                .wrap(true)
+                .use_markup(true)
+                .justify(gtk::Justification::Center)
+                .visible(false)
+                .css_classes(["meta-tags"])
+                .build();
+            let meta_caption = gtk::Label::builder()
+                .wrap(true)
+                .justify(gtk::Justification::Center)
+                .visible(false)
+                .css_classes(["meta-caption"])
+                .build();
             let info = gtk::Label::builder()
                 .wrap(true)
                 .justify(gtk::Justification::Center)
                 .visible(false)
                 .css_classes(["info"])
                 .build();
-            let meta_info = gtk::Label::builder()
-                .wrap(true)
-                .justify(gtk::Justification::Center)
-                .visible(false)
-                .css_classes(["meta-info"])
-                .build();
             pane.append(&scroller);
             pane.append(&caption);
+            pane.append(&meta_tags);
+            pane.append(&meta_caption);
             pane.append(&info);
-            pane.append(&meta_info);
-            (pane, scroller, picture, face_overlay, caption, info, meta_info)
+            (pane, scroller, picture, face_overlay, caption, meta_tags, meta_caption, info)
         };
 
-        let (ref_pane, ref_scroller, ref_picture, ref_face_overlay, ref_caption, ref_info, ref_meta_info) =
+        let (ref_pane, ref_scroller, ref_picture, ref_face_overlay, ref_caption, ref_meta_tags, ref_meta_caption, ref_info) =
             make_pane();
         ref_pane.set_visible(false);
         let ref_sep = gtk::Separator::builder()
@@ -159,7 +168,7 @@ impl Preview {
             .visible(false)
             .css_classes(["compare-sep"])
             .build();
-        let (main_pane, scroller, picture, face_overlay, caption, info, meta_info) = make_pane();
+        let (main_pane, scroller, picture, face_overlay, caption, meta_tags, meta_caption, info) = make_pane();
 
         root.append(&ref_pane);
         root.append(&ref_sep);
@@ -171,20 +180,23 @@ impl Preview {
             picture,
             face_overlay,
             caption,
+            meta_tags,
+            meta_caption,
             info,
-            meta_info,
             ref_pane,
             ref_sep,
             ref_scroller,
             ref_picture,
             ref_face_overlay,
             ref_caption,
+            ref_meta_tags,
+            ref_meta_caption,
             ref_info,
-            ref_meta_info,
             info_visible: Cell::new(false),
             show_faces: Cell::new(false),
             highlight_people: RefCell::default(),
             on_face_click: RefCell::default(),
+            on_tag_click: RefCell::default(),
             target: Cell::new(None),
             target_path: RefCell::default(),
             target_label: RefCell::default(),
@@ -207,6 +219,7 @@ impl Preview {
         });
         preview.connect_panning();
         preview.connect_face_draw();
+        preview.connect_tag_links();
         preview
     }
 
@@ -290,14 +303,30 @@ impl Preview {
         }
     }
 
-    /// `i`: toggle file/camera facts and AI metadata under the preview.
+    /// `i`: toggle technical file and camera facts under the preview.
     pub fn toggle_info(&self) {
         let visible = !self.info_visible.get();
         self.info_visible.set(visible);
         self.info.set_visible(visible);
         self.ref_info.set_visible(visible);
-        self.meta_info.set_visible(visible && !self.meta_info.label().is_empty());
-        self.ref_meta_info.set_visible(visible && !self.ref_meta_info.label().is_empty());
+    }
+
+    pub fn connect_tag_click(&self, f: impl Fn(String) + 'static) {
+        self.on_tag_click.replace(Some(Box::new(f)));
+    }
+
+    fn connect_tag_links(self: &Rc<Self>) {
+        for label in [&self.meta_tags, &self.ref_meta_tags] {
+            let weak = Rc::downgrade(self);
+            label.connect_activate_link(move |_, uri| {
+                if let Some(this) = weak.upgrade() {
+                    if let Some(cb) = &*this.on_tag_click.borrow() {
+                        cb(uri.to_string());
+                    }
+                }
+                glib::Propagation::Stop
+            });
+        }
     }
 
     /// `b`: toggle detected face bounding boxes & labels over the preview.
@@ -351,12 +380,13 @@ impl Preview {
             }
             let ref_shot = this.ref_shot.borrow();
             let Some(shot) = ref_shot.as_ref() else { return };
-            if shot.faces.is_empty() {
+            let Some(meta) = shot.meta.as_ref() else { return };
+            if meta.faces.is_empty() {
                 return;
             }
             let dims = this.ref_dimensions(shot);
             let hi = this.highlight_people.borrow();
-            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &shot.faces, shot.turns, &hi);
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &meta.faces, shot.turns, &hi);
         });
 
         // Clicking a face box when `b` is active opens instant single-face naming/rejection.
@@ -399,9 +429,19 @@ impl Preview {
         self.picture.add_controller(click);
     }
 
-    fn set_meta_line(&self, label: &gtk::Label, text: &str) {
-        label.set_label(text);
-        label.set_visible(self.info_visible.get() && !text.is_empty());
+    fn set_meta_display(tags_label: &gtk::Label, caption_label: &gtk::Label, meta: Option<&ImageMeta>) {
+        let Some(meta) = meta else {
+            tags_label.set_markup("");
+            tags_label.set_visible(false);
+            caption_label.set_label("");
+            caption_label.set_visible(false);
+            return;
+        };
+        let markup = format_meta_tags_markup(meta);
+        tags_label.set_markup(&markup);
+        tags_label.set_visible(!markup.is_empty());
+        caption_label.set_label(&meta.caption);
+        caption_label.set_visible(!meta.caption.is_empty());
     }
 
     pub fn is_comparing(&self) -> bool {
@@ -421,7 +461,7 @@ impl Preview {
             self.ref_picture.set_paintable(gdk::Paintable::NONE);
             self.ref_caption.set_label("");
             self.ref_info.set_label("");
-            self.set_meta_line(&self.ref_meta_info, "");
+            Self::set_meta_display(&self.ref_meta_tags, &self.ref_meta_caption, None);
             self.ref_pane.set_visible(false);
             self.ref_sep.set_visible(false);
             self.root.set_homogeneous(false);
@@ -437,7 +477,7 @@ impl Preview {
         self.ref_pane.set_visible(true);
         self.ref_sep.set_visible(true);
         self.root.set_homogeneous(true);
-        self.set_meta_line(&self.ref_meta_info, &shot.meta_line);
+        Self::set_meta_display(&self.ref_meta_tags, &self.ref_meta_caption, shot.meta.as_ref());
         self.ref_face_overlay.queue_draw();
         self.refresh_main_caption();
         if same {
@@ -647,7 +687,7 @@ impl Preview {
         self.picture.set_paintable(gdk::Paintable::NONE);
         self.caption.set_label("");
         self.info.set_label("");
-        self.set_meta_line(&self.meta_info, "");
+        Self::set_meta_display(&self.meta_tags, &self.meta_caption, None);
         self.target_faces.borrow_mut().clear();
         self.face_overlay.queue_draw();
         self.layout();
@@ -669,8 +709,8 @@ impl Preview {
 
     /// `neighbours` are decoded ahead once the shot itself is on screen.
     pub fn show(self: &Rc<Self>, shot: Shot, placeholder: Option<gdk::Texture>, neighbours: Vec<Shot>) {
-        self.set_meta_line(&self.meta_info, &shot.meta_line);
-        self.target_faces.replace(shot.faces.clone());
+        Self::set_meta_display(&self.meta_tags, &self.meta_caption, shot.meta.as_ref());
+        self.target_faces.replace(shot.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()));
         self.face_overlay.queue_draw();
         if self.wants(shot.id, shot.turns) {
             self.target_label.replace(shot.label.clone());
@@ -986,6 +1026,39 @@ fn rotate_box(x: f64, y: f64, w: f64, h: f64, turns: u8) -> (f64, f64, f64, f64)
         2 => (1.0 - (x + w), 1.0 - (y + h), w, h),
         3 => (y, 1.0 - (x + w), h, w),
         _ => (x, y, w, h),
+    }
+}
+
+/// Format `@people` (bold links), unnamed face count, and `#tags` (clickable links) as Pango markup.
+fn format_meta_tags_markup(meta: &ImageMeta) -> String {
+    let mut chips: Vec<String> = Vec::new();
+    for person in &meta.people {
+        let token = query::format_facet('@', person);
+        let href = glib::markup_escape_text(&token);
+        let text = glib::markup_escape_text(&format!("@{person}"));
+        chips.push(format!("<b><a href=\"{href}\">{text}</a></b>"));
+    }
+    if meta.face_count > meta.people.len() {
+        let extra = meta.face_count - meta.people.len();
+        let word = if extra == 1 { "face" } else { "faces" };
+        if meta.people.is_empty() {
+            chips.push(format!("{extra} {word}"));
+        } else {
+            chips.push(format!("+{extra} {word}"));
+        }
+    }
+    let mut tag_chips: Vec<String> = Vec::new();
+    for tag in &meta.tags {
+        let token = query::format_facet('#', tag);
+        let href = glib::markup_escape_text(&token);
+        let text = glib::markup_escape_text(&format!("#{tag}"));
+        tag_chips.push(format!("<a href=\"{href}\">{text}</a>"));
+    }
+    match (chips.is_empty(), tag_chips.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => chips.join("  "),
+        (true, false) => tag_chips.join("  "),
+        (false, false) => format!("{}  ·  {}", chips.join("  "), tag_chips.join("  ")),
     }
 }
 

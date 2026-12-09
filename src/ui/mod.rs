@@ -461,6 +461,15 @@ impl App {
                 }
             }
         });
+
+        let weak = Rc::downgrade(self);
+        self.preview.connect_tag_click(move |token| {
+            if let Some(app) = weak.upgrade() {
+                if !app.palette.is_open() && !app.people.is_open() {
+                    app.add_filter_token(&token);
+                }
+            }
+        });
     }
 
     // ── theme ────────────────────────────────────────────────────────────
@@ -643,8 +652,7 @@ impl App {
                     id: ref_id,
                     path: e.path.clone(),
                     label: self.display_name_of(&e.path),
-                    meta_line: e.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
-                    faces: e.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
+                    meta: e.meta.clone(),
                     turns: e.rotation,
                 })
             };
@@ -722,8 +730,7 @@ impl App {
                         id,
                         path: entry.path.clone(),
                         label: self.display_name_of(&entry.path),
-                        meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
-                        faces: entry.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
+                        meta: entry.meta.clone(),
                         turns: entry.rotation,
                     }
                 };
@@ -1050,6 +1057,24 @@ impl App {
 
     fn clear_filter(self: &Rc<Self>) {
         self.session.borrow_mut().clear_filter();
+        self.hovered.set(None);
+        self.sync();
+    }
+
+    /// Clicking a `@person` or `#tag` under the preview narrows the active filter by it.
+    fn add_filter_token(self: &Rc<Self>, token: &str) {
+        let next = {
+            let session = self.session.borrow();
+            let current = session.filter().raw.trim();
+            if current.is_empty() {
+                token.to_string()
+            } else if current.split_whitespace().any(|w| w.eq_ignore_ascii_case(token)) {
+                return;
+            } else {
+                format!("{current} {token}")
+            }
+        };
+        self.session.borrow_mut().set_filter(crate::query::Query::parse(&next));
         self.hovered.set(None);
         self.sync();
     }
@@ -1510,8 +1535,7 @@ impl App {
                 id,
                 path: entry.path.clone(),
                 label: self.display_name_of(&entry.path),
-                meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
-                faces: entry.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
+                meta: entry.meta.clone(),
                 turns: entry.rotation,
             }
         };

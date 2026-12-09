@@ -68,7 +68,8 @@ pub struct ImageMeta {
 }
 
 impl ImageMeta {
-    /// Compact one-line summary shown under the preview when `i` is toggled on.
+    /// Compact one-line summary for tests.
+    #[cfg(test)]
     pub fn summary_line(&self) -> String {
         let mut parts = Vec::new();
         if !self.caption.is_empty() {

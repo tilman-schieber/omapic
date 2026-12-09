@@ -73,11 +73,15 @@ gridview.grid > child:selected .name { color: @om_foreground; }
 .preview { padding: 12px 12px 6px 12px; }
 .preview.enlarged { padding: 0; background: @om_dark_background; }
 .preview .caption { padding-top: 8px; color: @om_muted; }
+.preview .meta-tags { padding-top: 3px; color: @om_muted; font-size: 8.5pt; }
+.preview .meta-tags link { color: @om_foreground; text-decoration: none; }
+.preview .meta-tags link:hover { color: @om_accent; text-decoration: underline; }
+.preview .meta-caption { padding-top: 2px; color: @om_muted; font-size: 8.5pt; font-style: italic; }
 .preview .info { padding-top: 3px; color: @om_muted; font-size: 8pt; }
-.preview .meta-info { padding-top: 2px; color: @om_foreground; font-size: 8.5pt; }
 .preview.enlarged .caption { padding: 6px 6px 0 6px; }
-.preview.enlarged .info { padding-bottom: 2px; }
-.preview.enlarged .meta-info { padding-bottom: 4px; }
+.preview.enlarged .meta-tags { padding: 3px 10px 0 10px; }
+.preview.enlarged .meta-caption { padding: 2px 10px 2px 10px; }
+.preview.enlarged .info { padding-bottom: 4px; }
 .compare-sep { min-width: 1px; background: @om_lighter_background; }
 
 /* ── status line ──────────────────────────────────────── */
