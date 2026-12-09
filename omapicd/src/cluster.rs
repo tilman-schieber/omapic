@@ -477,6 +477,86 @@ pub fn ignore_person(db: &mut Db, name: &str, ignored: bool) -> Result<String, S
     Ok(if ignored { format!("ignored @{norm}") } else { format!("unignored @{norm}") })
 }
 
+/// Assign and lock a single detected face by ID to `to_person` (rejecting any previous person).
+pub fn assign_face_by_id(db: &mut Db, face_id: i64, to_person: &str) -> Result<String, String> {
+    let norm = normalize_person(to_person);
+    if norm.is_empty() {
+        return Err("person name cannot be empty".into());
+    }
+    let to_id = db.ensure_person(&norm)?;
+    let old_person: Option<i64> = db
+        .conn
+        .query_row("SELECT person_id FROM image_faces WHERE id = ?1", [face_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown face id: {face_id}"))?;
+    let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    if let Some(old_id) = old_person.filter(|&id| id != to_id) {
+        tx.execute(
+            "INSERT OR IGNORE INTO face_rejections (face_id, person_id) VALUES (?1, ?2)",
+            params![face_id, old_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "DELETE FROM face_rejections WHERE face_id = ?1 AND person_id = ?2",
+        params![face_id, to_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE image_faces SET person_id = ?1, locked = 1, not_a_face = 0 WHERE id = ?2",
+        params![to_id, face_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    recompute_centroids(db)?;
+    Ok(format!("assigned face → @{norm}"))
+}
+
+/// Permanently reject a single face from its currently assigned person.
+pub fn reject_face_by_id(db: &mut Db, face_id: i64) -> Result<String, String> {
+    let old_person: Option<i64> = db
+        .conn
+        .query_row("SELECT person_id FROM image_faces WHERE id = ?1", [face_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown face id: {face_id}"))?;
+    let Some(pid) = old_person else {
+        return Ok("face had no assigned person".into());
+    };
+    let name: String = db
+        .conn
+        .query_row("SELECT name FROM people WHERE id = ?1", [pid], |r| r.get(0))
+        .unwrap_or_else(|_| "person".into());
+    let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO face_rejections (face_id, person_id) VALUES (?1, ?2)",
+        params![face_id, pid],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE image_faces SET person_id = NULL, locked = 0 WHERE id = ?1", [face_id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    recluster(db, false)?;
+    Ok(format!("rejected @{name} on face"))
+}
+
+/// Permanently mark a single detected face ID as not-a-face.
+pub fn mark_face_not_a_face_by_id(db: &mut Db, face_id: i64) -> Result<String, String> {
+    let changed = db
+        .conn
+        .execute(
+            "UPDATE image_faces SET not_a_face = 1, person_id = NULL, locked = 1 WHERE id = ?1",
+            [face_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("unknown face id: {face_id}"));
+    }
+    recompute_centroids(db)?;
+    Ok("marked detection as not-a-face".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

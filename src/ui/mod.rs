@@ -6,6 +6,7 @@ mod debug;
 mod grid;
 mod item;
 mod palette;
+mod people;
 mod preview;
 
 use std::cell::{Cell, RefCell};
@@ -24,6 +25,7 @@ use crate::theme::{self, Theme};
 use crate::thumbs::{Thumbnail, Thumbnailer};
 use item::ImageItem;
 use palette::Palette;
+use people::PeopleOverlay;
 use preview::{Preview, Shot};
 
 /// Thumbnails kept in memory; beyond this, off-screen ones are dropped again.
@@ -36,6 +38,7 @@ const HELP: &str = "\
 <b>n</b>  <b>N</b>               next / previous binned image
 <b>/</b>  <b>ctrl+f</b>          filter by @person, #tag, caption, filename (AND / OR / NOT)
 <b>t</b>                  filter starting from the selected photo's tags &amp; people
+<b>p</b>                  name people (face-crop cluster triage)
 <b>ctrl+shift+f</b>       search across the entire indexed SQLite library
 <b>enter</b>  <b>space</b>       enlarge preview
 <b>c</b>  <b>C</b>               2-up compare (pin A, browse B; C re-pins A)
@@ -58,7 +61,7 @@ const HELP: &str = "\
 <b>+</b>  <b>-</b>               larger / smaller thumbnails
 <b>f</b>                  file names under thumbnails
 <b>i</b>                  file, camera and AI metadata under the preview
-<b>b</b>                  face bounding boxes &amp; @person labels on the preview
+<b>b</b>                  face bounding boxes on the preview (click any box to name/reject)
 <b>ctrl+o</b>             quick directory navigator (new session)
 <b>ctrl+shift+o</b>       add a folder to what is shown (or drop files on the window)
 <b>[</b>  <b>]</b>               previous / next sibling folder
@@ -78,6 +81,7 @@ pub struct App {
     scroller: gtk::ScrolledWindow,
     preview: Rc<Preview>,
     palette: Rc<Palette>,
+    people: Rc<PeopleOverlay>,
     strip: gtk::Box,
     folder_label: gtk::Label,
     info: gtk::Label,
@@ -118,6 +122,8 @@ pub struct App {
     recent_dirs: RefCell<VecDeque<PathBuf>>,
     /// Common ancestor when session images span multiple directories.
     multi_root: RefCell<Option<PathBuf>>,
+    /// Person highlighted after opening a cluster's photos from the `p` overlay.
+    pinned_highlight: RefCell<Option<String>>,
     /// Started with `--print` / `--print0`: `q` exits immediately without asking.
     print_mode: bool,
     /// Optional read-only SQLite AI index path.
@@ -216,9 +222,12 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>, 
     content.append(&status);
 
     let palette = Palette::new(commands::titles(), HELP);
+    let people = PeopleOverlay::new();
     let overlay = gtk::Overlay::builder().child(&content).build();
     overlay.add_overlay(&palette.root);
+    overlay.add_overlay(&people.root);
     palette.set_focus_return(&grid);
+    people.set_focus_return(&grid);
 
     let window = gtk::ApplicationWindow::builder()
         .application(application)
@@ -253,6 +262,7 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>, 
         scroller,
         preview,
         palette,
+        people,
         strip,
         folder_label,
         info,
@@ -280,6 +290,7 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>, 
         current_dir: RefCell::new(current_dir),
         recent_dirs: RefCell::new(recent_dirs),
         multi_root: RefCell::new(multi_root),
+        pinned_highlight: RefCell::default(),
         print_mode: print.is_some(),
         db_path,
         db_monitor: RefCell::default(),
@@ -429,6 +440,15 @@ impl App {
         self.palette.connect_command(move |index| {
             if let Some(app) = weak.upgrade() {
                 glib::spawn_future_local(commands::run(app, index));
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.preview.connect_face_click(move |path, face| {
+            if let Some(app) = weak.upgrade() {
+                if !app.palette.is_open() && !app.people.is_open() {
+                    glib::spawn_future_local(commands::run_edit_face(app, path, face));
+                }
             }
         });
     }
@@ -633,9 +653,31 @@ impl App {
             self.selection.select_range(first as u32, (last - first + 1) as u32, true);
         }
         self.syncing.set(false);
+        self.update_face_highlights();
         self.scroll_to_selected();
         self.update_preview();
         self.update_status();
+    }
+
+    pub(super) fn set_pinned_highlight(&self, person: Option<String>) {
+        self.pinned_highlight.replace(person);
+        self.update_face_highlights();
+    }
+
+    fn update_face_highlights(&self) {
+        let raw = self.session.borrow().filter().raw.clone();
+        let mut people: Vec<String> = raw
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '&' | '(' | ')'))
+            .filter_map(|tok| tok.strip_prefix('@'))
+            .map(|s| s.trim_matches('"').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if people.is_empty() {
+            if let Some(pinned) = self.pinned_highlight.borrow().clone() {
+                people.push(pinned);
+            }
+        }
+        self.preview.set_highlight_people(people);
     }
 
     fn item(&self, id: ImageId) -> ImageItem {
@@ -1194,6 +1236,7 @@ impl App {
             self.toggle_enlarged();
         }
         self.hovered.set(None);
+        self.pinned_highlight.replace(None);
         self.refresh_names();
         self.sync();
         self.load_metadata();
@@ -1559,7 +1602,7 @@ impl App {
     }
 
     fn key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
-        if self.palette.is_open() {
+        if self.palette.is_open() || self.people.is_open() {
             return glib::Propagation::Proceed;
         }
         let handled = self.handle_key(key, state);
@@ -1606,6 +1649,9 @@ impl App {
             }
             (Key::t, _) => {
                 glib::spawn_future_local(commands::run_filter(self.clone(), true));
+            }
+            (Key::p | Key::P, _) => {
+                glib::spawn_future_local(commands::run_name_people(self.clone()));
             }
             (Key::bracketleft, _) => {
                 glib::spawn_future_local(commands::step_sibling(self.clone(), false));

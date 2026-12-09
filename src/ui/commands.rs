@@ -8,19 +8,22 @@ use gtk::gio;
 use gtk::prelude::GtkWindowExt;
 
 use super::palette::FilterSnapshot;
+use super::people::{ClusterAction, FaceAction};
 use super::App;
 use crate::cli::file_name;
 use crate::fsops::{self, Op};
+use crate::meta::{self, FaceBox};
 use crate::montage::{self, ContactSheet};
 use crate::query::Query;
 use crate::theme::Theme;
-use crate::{history, meta, shell};
+use crate::{history, shell};
 
 #[derive(Clone, Copy)]
 enum Command {
     Open,
     Add,
     SearchLibrary,
+    NamePeople,
     Transfer(Op),
     Rename,
     ContactSheet,
@@ -41,6 +44,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Open folder… (new session)", Command::Open),
     ("Add folder to what is shown…", Command::Add),
     ("Search indexed library… (new session)", Command::SearchLibrary),
+    ("Name people (face clusters)…", Command::NamePeople),
     ("Move workspace to folder…", Command::Transfer(Op::Move)),
     ("Copy workspace to folder…", Command::Transfer(Op::Copy)),
     ("Symlink workspace into folder…", Command::Transfer(Op::Symlink)),
@@ -140,6 +144,50 @@ pub async fn run_library_search(app: Rc<App>) {
     execute(app, Command::SearchLibrary).await;
 }
 
+/// `p` / `P`: rapid face-crop people naming overlay (4 clear face crops per cluster).
+pub async fn run_name_people(app: Rc<App>) {
+    execute(app, Command::NamePeople).await;
+}
+
+/// Clicking a face box in the preview when `b` is active: assign, reject, or mark not-a-face.
+pub async fn run_edit_face(app: Rc<App>, path: PathBuf, face: FaceBox) {
+    let named = load_named_people(&app).await;
+    let action = app.people.ask_single_face(path, &face, named).await;
+    app.people.close();
+    let result = match action {
+        FaceAction::Assign(to) => {
+            run_omapicd(&app, vec!["people".into(), "assign-face".into(), face.id.to_string(), to]).await
+        }
+        FaceAction::Reject => {
+            run_omapicd(&app, vec!["people".into(), "reject-face".into(), face.id.to_string()]).await
+        }
+        FaceAction::NotAFace => {
+            run_omapicd(&app, vec!["people".into(), "not-a-face-id".into(), face.id.to_string()]).await
+        }
+        FaceAction::Close => return,
+    };
+    match result {
+        Ok(msg) => {
+            app.load_metadata();
+            app.say(&msg, false);
+        }
+        Err(err) => app.say(&err, true),
+    }
+}
+
+async fn load_named_people(app: &Rc<App>) -> Vec<String> {
+    let Some(db) = app.db_path().cloned() else { return Vec::new() };
+    gio::spawn_blocking(move || {
+        meta::library_facets(&db)
+            .into_iter()
+            .filter(|f| f.sigil == '@' && !f.name.starts_with("person_"))
+            .map(|f| f.name)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// `q`: confirm before discarding organizing work (skipped in `--print` pipelines).
 pub async fn confirm_quit(app: Rc<App>) {
     if let Some(lost) = app.session.borrow().work_summary() {
@@ -156,6 +204,7 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::Open => open(&app).await,
         Command::Add => add(&app).await,
         Command::SearchLibrary => search_library(&app).await,
+        Command::NamePeople => name_people(&app).await,
         Command::Shell => shell(&app).await,
         Command::Transfer(op) => transfer(&app, op).await,
         Command::Rename => rename(&app).await,
@@ -466,6 +515,116 @@ async fn search_library(app: &Rc<App>) -> Outcome {
     let dir = crate::cli::common_parent(&paths);
     let count = app.open(crate::cli::Input { paths, select: None, dir });
     Ok(Some(format!("{count} images matching '{}'", query.raw)))
+}
+
+async fn name_people(app: &Rc<App>) -> Outcome {
+    let Some(db) = app.db_path().cloned() else {
+        return Err("no AI index database configured".into());
+    };
+    if !db.is_file() {
+        return Err(format!("no AI index database at {}", crate::cli::short_path(&db)));
+    }
+    let db_load = db.clone();
+    let mut clusters = gio::spawn_blocking(move || meta::load_clusters(&db_load))
+        .await
+        .map_err(|_| "cluster load crashed".to_string())??;
+    if clusters.is_empty() {
+        return Err("no face clusters yet (run `omapicd scan` or `omapicd people recluster`)".into());
+    }
+
+    let mut named: Vec<String> = clusters
+        .iter()
+        .filter(|c| !c.unnamed)
+        .map(|c| c.name.clone())
+        .collect();
+    let mut idx = 0usize;
+    let mut changed = 0usize;
+
+    loop {
+        if clusters.is_empty() {
+            app.people.close();
+            break;
+        }
+        idx %= clusters.len();
+        let unnamed_left = clusters.iter().filter(|c| c.unnamed).count();
+        let current = clusters[idx].clone();
+        let action = app
+            .people
+            .ask_cluster(&current, idx, clusters.len(), unnamed_left, named.clone())
+            .await;
+
+        match action {
+            ClusterAction::Rename(new_name) => {
+                if new_name == current.name {
+                    idx = (idx + 1) % clusters.len();
+                    continue;
+                }
+                match run_omapicd(app, vec!["people".into(), "rename".into(), current.name.clone(), new_name.clone()]).await {
+                    Ok(msg) => {
+                        changed += 1;
+                        app.say(&msg, false);
+                        if !new_name.starts_with("person_") && !named.contains(&new_name) {
+                            named.push(new_name.clone());
+                            named.sort();
+                        }
+                        clusters.remove(idx);
+                        app.load_metadata();
+                    }
+                    Err(e) => app.say(&e, true),
+                }
+            }
+            ClusterAction::Ignore => {
+                match run_omapicd(app, vec!["people".into(), "ignore".into(), current.name.clone()]).await {
+                    Ok(msg) => {
+                        changed += 1;
+                        app.say(&msg, false);
+                        clusters.remove(idx);
+                        app.load_metadata();
+                    }
+                    Err(e) => app.say(&e, true),
+                }
+            }
+            ClusterAction::OpenPhotos => {
+                app.people.close();
+                let query = Query::parse(&format!("@{}", current.name));
+                let db_q = db.clone();
+                let q_clone = query.clone();
+                let paths = gio::spawn_blocking(move || meta::search_library(&db_q, &q_clone))
+                    .await
+                    .map_err(|_| "library search crashed".to_string())??;
+                if paths.is_empty() {
+                    return Err(format!("no photos found for @{}", current.name));
+                }
+                if let Some(lost) = app.session.borrow().work_summary() {
+                    let question = format!("Discard the current session ({lost})?");
+                    if app.palette.ask_yes_no(&question, false).await != Some(true) {
+                        return Ok(None);
+                    }
+                }
+                let dir = crate::cli::common_parent(&paths);
+                let count = app.open(crate::cli::Input { paths, select: None, dir });
+                app.preview.set_show_faces(true);
+                app.set_pinned_highlight(Some(current.name.clone()));
+                return Ok(Some(format!("{count} photos of @{} (click any face box to edit)", current.name)));
+            }
+            ClusterAction::Next => {
+                idx = (idx + 1) % clusters.len();
+            }
+            ClusterAction::Prev => {
+                idx = (idx + clusters.len() - 1) % clusters.len();
+            }
+            ClusterAction::Close => {
+                app.people.close();
+                break;
+            }
+        }
+    }
+
+    if changed > 0 {
+        Ok(Some(format!("updated {changed} person cluster(s)")))
+    } else {
+        Ok(None)
+    }
 }
 
 /// More images for the session at hand; nothing is lost, so no questions.

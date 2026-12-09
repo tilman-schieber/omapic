@@ -138,6 +138,12 @@ enum PeopleCmd {
         #[arg(long)]
         full: bool,
     },
+    /// Assign and lock a single face detection by ID to a person
+    AssignFace { face_id: i64, to: String },
+    /// Permanently reject a single face detection by ID from its current person
+    RejectFace { face_id: i64 },
+    /// Permanently mark a single face detection by ID as not-a-face
+    NotAFaceId { face_id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -239,6 +245,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 PeopleCmd::Recluster { full } => {
                     let (matched, clusters) = cluster::recluster(&mut db, full)?;
                     println!("recluster complete: {matched} matched, {clusters} new clusters");
+                    Ok(())
+                }
+                PeopleCmd::AssignFace { face_id, to } => {
+                    let msg = cluster::assign_face_by_id(&mut db, face_id, &to)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                PeopleCmd::RejectFace { face_id } => {
+                    let msg = cluster::reject_face_by_id(&mut db, face_id)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                PeopleCmd::NotAFaceId { face_id } => {
+                    let msg = cluster::mark_face_not_a_face_by_id(&mut db, face_id)?;
+                    println!("{msg}");
                     Ok(())
                 }
             }

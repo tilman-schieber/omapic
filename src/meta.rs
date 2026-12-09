@@ -8,10 +8,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gtk::gdk;
+use gtk::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
+use gtk::prelude::*;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 
 use crate::cli::{self, natural_cmp};
 use crate::query::Query;
+use crate::{quick, thumbs};
 
 /// Tags and faces with confidence strictly below this threshold are ignored.
 /// Rows with `NULL` confidence are treated as `1.0` (always shown).
@@ -20,11 +24,31 @@ pub const MIN_CONFIDENCE: f64 = 0.5;
 /// A detected face bounding box in normalized `[0.0, 1.0]` image coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FaceBox {
+    pub id: i64,
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
     pub person: Option<String>,
+}
+
+/// One face crop sample belonging to a person/cluster.
+#[derive(Debug, Clone)]
+pub struct FaceSample {
+    pub path: PathBuf,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A named person or unnamed `person_NN` cluster with its clearest face samples.
+#[derive(Debug, Clone)]
+pub struct PersonCluster {
+    pub name: String,
+    pub unnamed: bool,
+    pub photo_count: usize,
+    pub samples: Vec<FaceSample>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -193,7 +217,7 @@ fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, ou
         "p.name"
     };
     let face_sql = format!(
-        "SELECT f.image_id, {ignored_expr}, f.x, f.y, f.w, f.h \
+        "SELECT f.id, f.image_id, {ignored_expr}, f.x, f.y, f.w, f.h \
          FROM image_faces f \
          LEFT JOIN people p ON p.id = f.person_id \
          WHERE f.image_id IN ({placeholders}) \
@@ -204,14 +228,15 @@ fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, ou
         if let Ok(rows) = stmt.query_map(params_from_iter(ids.iter()), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<f64>>(2)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<f64>>(3)?,
                 row.get::<_, Option<f64>>(4)?,
                 row.get::<_, Option<f64>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
             ))
         }) {
-            for (img_id, person, x, y, w, h) in rows.flatten() {
+            for (face_id, img_id, person, x, y, w, h) in rows.flatten() {
                 if let Some(path) = id_to_path.get(&img_id) {
                     if let Some(meta) = out.get_mut(path) {
                         meta.face_count += 1;
@@ -222,6 +247,7 @@ fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, ou
                         if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
                             if w > 0.0 && h > 0.0 {
                                 meta.faces.push(FaceBox {
+                                    id: face_id,
                                     x: x as f32,
                                     y: y as f32,
                                     w: w as f32,
@@ -420,6 +446,112 @@ pub fn compute_facets<'a>(
             .then_with(|| a.name.cmp(&b.name))
     });
     out
+}
+
+/// Load all non-ignored people/clusters with up to 4 sharpest/largest face samples each.
+/// Unnamed `person_*` clusters come first (largest count first), then named people.
+pub fn load_clusters(db_path: &Path) -> Result<Vec<PersonCluster>, String> {
+    let conn = open_readonly(db_path)
+        .ok_or_else(|| format!("no AI index database at {}", cli::short_path(db_path)))?;
+    let not_face_filter = if has_column(&conn, "image_faces", "not_a_face") {
+        "AND COALESCE(f.not_a_face, 0) = 0"
+    } else {
+        ""
+    };
+    let ignored_filter = if has_column(&conn, "people", "ignored") {
+        "WHERE COALESCE(p.ignored, 0) = 0"
+    } else {
+        ""
+    };
+
+    let sql = format!(
+        "SELECT p.id, p.name, COUNT(DISTINCT f.image_id) AS cnt \
+         FROM people p \
+         JOIN image_faces f ON f.person_id = p.id \
+           AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter} \
+         {ignored_filter} \
+         GROUP BY p.id \
+         HAVING cnt > 0 \
+         ORDER BY (p.name LIKE 'person_%') DESC, cnt DESC, p.name ASC"
+    );
+    let people: Vec<(i64, String, usize)> = {
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("read clusters: {e}"))?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("query clusters: {e}"))?
+            .flatten()
+            .collect()
+    };
+
+    let sample_sql = format!(
+        "SELECT i.path, f.x, f.y, f.w, f.h \
+         FROM image_faces f \
+         JOIN images i ON i.id = f.image_id \
+         WHERE f.person_id = ?1 \
+           AND f.w > 0 AND f.h > 0 \
+           AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter} \
+         ORDER BY (f.w * f.h * COALESCE(f.confidence, 1.0)) DESC \
+         LIMIT 12"
+    );
+    let mut sample_stmt = conn.prepare(&sample_sql).map_err(|e| format!("sample query: {e}"))?;
+
+    let mut out = Vec::with_capacity(people.len());
+    for (pid, name, photo_count) in people {
+        let mut samples = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+        if let Ok(rows) = sample_stmt.query_map([pid], |r| {
+            Ok((
+                PathBuf::from(r.get::<_, String>(0)?),
+                r.get::<_, f64>(1)? as f32,
+                r.get::<_, f64>(2)? as f32,
+                r.get::<_, f64>(3)? as f32,
+                r.get::<_, f64>(4)? as f32,
+            ))
+        }) {
+            for (path, x, y, w, h) in rows.flatten() {
+                if samples.len() >= 4 {
+                    break;
+                }
+                if path.is_file() && seen_paths.insert(path.clone()) {
+                    samples.push(FaceSample { path, x, y, w, h });
+                }
+            }
+        }
+        if !samples.is_empty() {
+            let norm = name.to_lowercase();
+            let unnamed = norm.starts_with("person_");
+            out.push(PersonCluster { name: norm, unnamed, photo_count, samples });
+        }
+    }
+    Ok(out)
+}
+
+/// Decode `path` and return a padded square face crop scaled to `size x size`. Blocking.
+pub fn crop_face_texture(path: &Path, x: f32, y: f32, w: f32, h: f32, size: i32) -> Option<gdk::Texture> {
+    // Decode at enough resolution that even small group-photo faces stay crisp.
+    let target_edge = if w.min(h) < 0.06 { 2400 } else { 1400 };
+    let texture = thumbs::decode(path, target_edge, 0)?;
+    let (tw, th) = (texture.width(), texture.height());
+    if tw <= 0 || th <= 0 {
+        return None;
+    }
+
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    let pixbuf = Pixbuf::from_bytes(&bytes, Colorspace::Rgb, true, 8, tw, th, stride as i32);
+
+    // Build a generous padded square around the face center (45% margin for hair/chin context).
+    let cx = (x + w * 0.5) * tw as f32;
+    let cy = (y + h * 0.5) * th as f32;
+    let side = ((w * tw as f32).max(h * th as f32) * 1.9).max(32.0).min(tw.min(th) as f32);
+    let left = (cx - side * 0.5).clamp(0.0, (tw as f32 - side).max(0.0)).round() as i32;
+    let top = (cy - side * 0.5).clamp(0.0, (th as f32 - side).max(0.0)).round() as i32;
+    let cw = (side.round() as i32).clamp(1, tw - left);
+    let ch = (side.round() as i32).clamp(1, th - top);
+
+    let sub = pixbuf.new_subpixbuf(left, top, cw, ch);
+    let scaled = sub.scale_simple(size, size, InterpType::Bilinear)?;
+    Some(quick::texture_from_pixbuf(&scaled))
 }
 
 #[cfg(test)]

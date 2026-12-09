@@ -148,6 +148,7 @@ nothing is gone for good.
 | `n` / `N` | next / previous binned image |
 | `/` / `Ctrl+F` | live boolean filter by `@person`, `#tag`, caption, face count, filename (`Tab` AND, `Shift+Tab` OR) |
 | `t` | filter with the selected photo's `@people` and `#tags` floated to the top |
+| `p` | rapid face-crop people naming overlay (4 face crops per cluster, enter names & advances, `Ctrl+I` ignores) |
 | `Ctrl+Shift+F` | search across the entire indexed SQLite library (opens matches as a session) |
 | `[` / `]` | previous / next sibling folder with images |
 
@@ -180,7 +181,7 @@ nothing is gone for good.
 | `z` | actual pixels at the pointer; drag or `Shift`+arrows / `H J K L` pan; the position is kept from image to image |
 | `r` / `R` | rotate right / left — in the session only, until saved from the palette |
 | `i` | file, camera and AI metadata (caption, `@people`, `#tags`) under the preview |
-| `b` | toggle detected face bounding boxes & `@person` labels over the preview |
+| `b` | toggle detected face bounding boxes & `@person` labels over the preview (click any box to name/reject) |
 | `f` | file names under thumbnails |
 | `+` / `-` | larger / smaller thumbnails |
 
@@ -349,8 +350,14 @@ omapicd status                        # index progress & counts
 Or run `omapicd` as a systemd user service (`pkg/omapicd.service`).
 
 **Naming people & flagging false positives**:
-- In `omapic`, filter `@person_01` (`Ctrl+Shift+F`), press `b` to inspect face
-  boxes, and run `:` → *Rename / merge person…* to name them `@alice`.
+- Press **`p`** inside `omapic` to open the face-crop naming overlay: it shows
+  4 tight face crops for each unnamed cluster (even for people who only appear
+  in large group photos). Type a name + `Enter` to rename/merge and auto-advance
+  to the next cluster, `Ctrl+I` to ignore strangers, or `Ctrl+O` to open all
+  photos of that cluster with their face highlighted.
+- Press **`b`** on any photo to show face boxes (the filtered `@person` pops
+  in bright green while other faces dim) and **click any face box** to assign,
+  reject (`Ctrl+X`), or mark that exact detection as not-a-face (`Ctrl+D`).
 - To fix false positives, bin the wrong photos (e.g. `9`), switch to `Alt+9`,
   and run `:` → *Reject person from workspace…*, *Reassign person in
   workspace…*, *Mark faces in workspace as not a face…*, or *Reject AI tag from

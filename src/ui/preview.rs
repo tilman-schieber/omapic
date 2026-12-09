@@ -70,6 +70,8 @@ pub struct Preview {
 
     info_visible: Cell<bool>,
     show_faces: Cell<bool>,
+    highlight_people: RefCell<Vec<String>>,
+    on_face_click: RefCell<Option<Box<dyn Fn(PathBuf, FaceBox)>>>,
 
     target: Cell<Option<ImageId>>,
     target_path: RefCell<PathBuf>,
@@ -181,6 +183,8 @@ impl Preview {
             ref_meta_info,
             info_visible: Cell::new(false),
             show_faces: Cell::new(false),
+            highlight_people: RefCell::default(),
+            on_face_click: RefCell::default(),
             target: Cell::new(None),
             target_path: RefCell::default(),
             target_label: RefCell::default(),
@@ -299,10 +303,28 @@ impl Preview {
     /// `b`: toggle detected face bounding boxes & labels over the preview.
     pub fn toggle_faces(&self) -> bool {
         let on = !self.show_faces.get();
+        self.set_show_faces(on);
+        on
+    }
+
+    pub fn set_show_faces(&self, on: bool) {
         self.show_faces.set(on);
         self.face_overlay.queue_draw();
         self.ref_face_overlay.queue_draw();
-        on
+    }
+
+    pub fn set_highlight_people(&self, people: Vec<String>) {
+        if *self.highlight_people.borrow() != people {
+            self.highlight_people.replace(people);
+            if self.show_faces.get() {
+                self.face_overlay.queue_draw();
+                self.ref_face_overlay.queue_draw();
+            }
+        }
+    }
+
+    pub fn connect_face_click(&self, f: impl Fn(PathBuf, FaceBox) + 'static) {
+        self.on_face_click.replace(Some(Box::new(f)));
     }
 
     fn connect_face_draw(self: &Rc<Self>) {
@@ -317,7 +339,8 @@ impl Preview {
                 return;
             }
             let dims = this.target.get().and_then(|id| this.dimensions(id));
-            draw_face_boxes(cr, w as f64, h as f64, dims, &this.picture, &faces, this.target_turns.get());
+            let hi = this.highlight_people.borrow();
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.picture, &faces, this.target_turns.get(), &hi);
         });
 
         let weak = Rc::downgrade(self);
@@ -332,8 +355,48 @@ impl Preview {
                 return;
             }
             let dims = this.ref_dimensions(shot);
-            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &shot.faces, shot.turns);
+            let hi = this.highlight_people.borrow();
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &shot.faces, shot.turns, &hi);
         });
+
+        // Clicking a face box when `b` is active opens instant single-face naming/rejection.
+        let click = gtk::GestureClick::new();
+        let weak = Rc::downgrade(self);
+        click.connect_released(move |_, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            let Some(this) = weak.upgrade() else { return };
+            if !this.show_faces.get() {
+                return;
+            }
+            let area_w = this.picture.width() as f64;
+            let area_h = this.picture.height() as f64;
+            let dims = this.target.get().and_then(|id| this.dimensions(id));
+            let Some((ox, oy, draw_w, draw_h)) = fitted_rect(area_w, area_h, dims, &this.picture) else { return };
+            let turns = this.target_turns.get();
+            let hit = this
+                .target_faces
+                .borrow()
+                .iter()
+                .find(|face| {
+                    let (nx, ny, nw, nh) =
+                        rotate_box(face.x as f64, face.y as f64, face.w as f64, face.h as f64, turns % 4);
+                    let fx = ox + nx * draw_w;
+                    let fy = oy + ny * draw_h;
+                    let fw = nw * draw_w;
+                    let fh = nh * draw_h;
+                    x >= fx - 6.0 && x <= fx + fw + 6.0 && y >= fy - 22.0 && y <= fy + fh + 6.0
+                })
+                .cloned();
+            if let Some(face) = hit {
+                let path = this.target_path.borrow().clone();
+                if let Some(cb) = &*this.on_face_click.borrow() {
+                    cb(path, face);
+                }
+            }
+        });
+        self.picture.add_controller(click);
     }
 
     fn set_meta_line(&self, label: &gtk::Label, text: &str) {
@@ -804,17 +867,13 @@ impl Preview {
     }
 }
 
-/// Draw crisp face bounding boxes & `@person` labels aligned to the rendered image.
-fn draw_face_boxes(
-    cr: &cairo::Context,
+fn fitted_rect(
     area_w: f64,
     area_h: f64,
     dims: Option<(i32, i32)>,
     picture: &gtk::Picture,
-    faces: &[FaceBox],
-    turns: u8,
-) {
-    let Some((iw, ih)) = dims.filter(|&(w, h)| w > 0 && h > 0) else { return };
+) -> Option<(f64, f64, f64, f64)> {
+    let (iw, ih) = dims.filter(|&(w, h)| w > 0 && h > 0)?;
     let (iw, ih) = (iw as f64, ih as f64);
     let scale = match picture.content_fit() {
         gtk::ContentFit::ScaleDown => (area_w / iw).min(area_h / ih).min(1.0),
@@ -823,24 +882,69 @@ fn draw_face_boxes(
     let (draw_w, draw_h) = (iw * scale, ih * scale);
     let ox = (area_w - draw_w) / 2.0;
     let oy = (area_h - draw_h) / 2.0;
+    Some((ox, oy, draw_w, draw_h))
+}
+
+/// Draw crisp face bounding boxes & `@person` labels aligned to the rendered image.
+/// When `highlight` is non-empty (e.g. filtering `@person_01` in a group shot),
+/// matching faces pop with thick vivid boxes while other faces dim subtly.
+fn draw_face_boxes(
+    cr: &cairo::Context,
+    area_w: f64,
+    area_h: f64,
+    dims: Option<(i32, i32)>,
+    picture: &gtk::Picture,
+    faces: &[FaceBox],
+    turns: u8,
+    highlight: &[String],
+) {
+    let Some((ox, oy, draw_w, draw_h)) = fitted_rect(area_w, area_h, dims, picture) else { return };
+    let filtering_people = !highlight.is_empty();
 
     cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(12.0);
-    cr.set_line_width(2.0);
 
-    for face in faces {
+    // Draw dimmed boxes first so highlighted boxes and labels always sit on top.
+    let mut order: Vec<usize> = (0..faces.len()).collect();
+    order.sort_by_key(|&i| {
+        faces[i]
+            .person
+            .as_ref()
+            .is_some_and(|p| highlight.iter().any(|h| p.contains(h)))
+    });
+
+    for idx in order {
+        let face = &faces[idx];
+        let is_hi = face
+            .person
+            .as_ref()
+            .is_some_and(|p| highlight.iter().any(|h| p.contains(h)));
+        let dimmed = filtering_people && !is_hi;
+
         let (nx, ny, nw, nh) = rotate_box(face.x as f64, face.y as f64, face.w as f64, face.h as f64, turns % 4);
         let x = ox + nx * draw_w;
         let y = oy + ny * draw_h;
         let w = nw * draw_w;
         let h = nh * draw_h;
 
-        // Shadow outline for legibility on bright photos, then crisp foreground box.
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.75);
-        cr.rectangle(x - 1.0, y - 1.0, w + 2.0, h + 2.0);
+        if dimmed {
+            cr.set_line_width(1.2);
+            cr.set_source_rgba(0.85, 0.85, 0.88, 0.35);
+            cr.rectangle(x, y, w, h);
+            let _ = cr.stroke();
+            continue;
+        }
+
+        let lw = if is_hi { 3.5 } else { 2.0 };
+        cr.set_line_width(lw + 2.0);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.80);
+        cr.rectangle(x, y, w, h);
         let _ = cr.stroke();
 
-        if face.person.is_some() {
+        cr.set_line_width(lw);
+        if is_hi {
+            cr.set_source_rgba(0.25, 0.95, 0.65, 1.0);
+        } else if face.person.is_some() {
             cr.set_source_rgba(0.45, 0.85, 1.0, 0.95);
         } else {
             cr.set_source_rgba(0.95, 0.80, 0.35, 0.90);
@@ -858,10 +962,18 @@ fn draw_face_boxes(
             let bw = ext.width() + pad_x * 2.0;
             let bh = ext.height() + pad_y * 2.0;
             let ly = if y - bh - 2.0 >= 0.0 { y - bh - 2.0 } else { y + 2.0 };
-            cr.set_source_rgba(0.08, 0.08, 0.10, 0.82);
+            if is_hi {
+                cr.set_source_rgba(0.25, 0.95, 0.65, 0.95);
+            } else {
+                cr.set_source_rgba(0.08, 0.08, 0.10, 0.82);
+            }
             cr.rectangle(x, ly, bw, bh);
             let _ = cr.fill();
-            cr.set_source_rgba(0.96, 0.97, 0.99, 0.98);
+            if is_hi {
+                cr.set_source_rgba(0.05, 0.08, 0.07, 1.0);
+            } else {
+                cr.set_source_rgba(0.96, 0.97, 0.99, 0.98);
+            }
             cr.move_to(x + pad_x - ext.x_bearing(), ly + pad_y - ext.y_bearing());
             let _ = cr.show_text(&tag);
         }
