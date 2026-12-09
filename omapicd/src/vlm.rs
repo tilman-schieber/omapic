@@ -1,0 +1,181 @@
+//! Stage 2 rich caption & open-ended tag generation via local Ollama VLM
+//! (default `qwen3-vl:8b`, configurable via `--model` / `OMAPICD_MODEL`).
+
+use std::io::Cursor;
+use std::time::Duration;
+
+use base64::Engine;
+use image::DynamicImage;
+use image::codecs::jpeg::JpegEncoder;
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+pub const DEFAULT_VLM_MODEL: &str = "qwen3-vl:8b";
+const MAX_VLM_EDGE: u32 = 1024;
+
+pub struct VlmClient {
+    client: reqwest::blocking::Client,
+    base_url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VlmResult {
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    stream: bool,
+    think: bool,
+    format: serde_json::Value,
+    messages: Vec<ChatMessage<'a>>,
+    options: ChatOptions,
+}
+
+#[derive(Serialize)]
+struct ChatOptions {
+    temperature: f32,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+    images: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    message: ResponseMessage,
+}
+
+#[derive(Deserialize)]
+struct ResponseMessage {
+    content: String,
+}
+
+const PROMPT: &str = "\
+Analyze this photograph for an image library search index.
+Return JSON with:
+- \"caption\": one concise, factual sentence (max 20 words) describing the scene, subjects, setting, and mood.
+- \"tags\": 4 to 10 short lowercase keyword tags (1-2 words each, e.g. \"sunset\", \"mountain\", \"street food\", \"portrait\", \"golden hour\", \"cat\", \"blurry\"). No hashtags, no names of people.";
+
+impl VlmClient {
+    pub fn new(base_url: Option<String>, model: Option<String>) -> Result<Self, String> {
+        let base_url = base_url
+            .or_else(|| std::env::var("OLLAMA_HOST").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string());
+        let base_url = if base_url.starts_with("http://") || base_url.starts_with("https://") {
+            base_url
+        } else {
+            format!("http://{base_url}")
+        };
+        let model = model
+            .or_else(|| std::env::var("OMAPICD_MODEL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| DEFAULT_VLM_MODEL.to_string());
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("vlm http client: {e}"))?;
+        Ok(VlmClient { client, base_url: base_url.trim_end_matches('/').to_string(), model })
+    }
+
+    /// Check if Ollama is reachable and has `self.model` installed.
+    pub fn check_available(&self) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct TagsResp {
+            models: Vec<ModelEntry>,
+        }
+        #[derive(Deserialize)]
+        struct ModelEntry {
+            name: String,
+        }
+        let url = format!("{}/api/tags", self.base_url);
+        let resp: TagsResp = self
+            .client
+            .get(&url)
+            .send()
+            .map_err(|e| format!("cannot reach ollama at {}: {e}", self.base_url))?
+            .error_for_status()
+            .map_err(|e| format!("ollama status: {e}"))?
+            .json()
+            .map_err(|e| format!("ollama parse: {e}"))?;
+        let want = self.model.as_str();
+        let found = resp
+            .models
+            .iter()
+            .any(|m| m.name == want || m.name.strip_suffix(":latest") == Some(want));
+        if !found {
+            return Err(format!(
+                "ollama model '{}' not pulled (run `ollama pull {}`)",
+                self.model, self.model
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn describe(&self, img: &DynamicImage) -> Result<VlmResult, String> {
+        let resized = if img.width().max(img.height()) > MAX_VLM_EDGE {
+            img.thumbnail(MAX_VLM_EDGE, MAX_VLM_EDGE)
+        } else {
+            img.clone()
+        };
+        let rgb = resized.to_rgb8();
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), 85)
+            .encode_image(&rgb)
+            .map_err(|e| format!("jpeg encode for VLM: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "caption": { "type": "string" },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                }
+            },
+            "required": ["caption", "tags"]
+        });
+
+        let req = ChatRequest {
+            model: &self.model,
+            stream: false,
+            think: false,
+            format: schema,
+            messages: vec![ChatMessage { role: "user", content: PROMPT, images: vec![b64] }],
+            options: ChatOptions { temperature: 0.2 },
+        };
+
+        let url = format!("{}/api/chat", self.base_url);
+        let resp: ChatResponse = self
+            .client
+            .post(&url)
+            .json(&req)
+            .send()
+            .map_err(|e| format!("ollama chat: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("ollama chat status: {e}"))?
+            .json()
+            .map_err(|e| format!("ollama chat decode: {e}"))?;
+
+        let mut parsed: VlmResult = serde_json::from_str(resp.message.content.trim())
+            .map_err(|e| format!("parse VLM JSON: {e} (got: {})", resp.message.content))?;
+        parsed.caption = parsed.caption.trim().to_string();
+        parsed.tags = parsed
+            .tags
+            .into_iter()
+            .map(|t| t.trim().trim_start_matches('#').to_lowercase())
+            .filter(|t| !t.is_empty() && t.len() <= 32)
+            .collect();
+        parsed.tags.sort();
+        parsed.tags.dedup();
+        Ok(parsed)
+    }
+}

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "omapicd"]
+default-members = [".", "omapicd"]
+
 [package]
 name = "omapic"
 version = "0.1.0"

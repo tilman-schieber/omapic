@@ -1,0 +1,14 @@
+[Unit]
+Description=omapic AI image tagging and face recognition daemon
+After=graphical-session.target ollama.service
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/omapicd watch %h/Pictures
+Restart=on-failure
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

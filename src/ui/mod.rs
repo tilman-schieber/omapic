@@ -57,7 +57,8 @@ const HELP: &str = "\
 <b>y</b>  <b>Y</b>               copy path of the image(s) / of everything shown
 <b>+</b>  <b>-</b>               larger / smaller thumbnails
 <b>f</b>                  file names under thumbnails
-<b>i</b>                  file and camera info under the preview
+<b>i</b>                  file, camera and AI metadata under the preview
+<b>b</b>                  face bounding boxes &amp; @person labels on the preview
 <b>ctrl+o</b>             quick directory navigator (new session)
 <b>ctrl+shift+o</b>       add a folder to what is shown (or drop files on the window)
 <b>[</b>  <b>]</b>               previous / next sibling folder
@@ -470,7 +471,7 @@ impl App {
     }
 
     /// Load AI captions, tags, and faces for the current session off-thread.
-    fn load_metadata(self: &Rc<Self>) {
+    pub(super) fn load_metadata(self: &Rc<Self>) {
         let Some(db) = self.db_path.clone() else { return };
         let paths: Vec<PathBuf> = self
             .session
@@ -613,6 +614,7 @@ impl App {
                     path: e.path.clone(),
                     label: self.display_name_of(&e.path),
                     meta_line: e.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
+                    faces: e.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
                     turns: e.rotation,
                 })
             };
@@ -669,6 +671,7 @@ impl App {
                         path: entry.path.clone(),
                         label: self.display_name_of(&entry.path),
                         meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
+                        faces: entry.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
                         turns: entry.rotation,
                     }
                 };
@@ -1451,6 +1454,7 @@ impl App {
                 path: entry.path.clone(),
                 label: self.display_name_of(&entry.path),
                 meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
+                faces: entry.meta.as_ref().map_or_else(Vec::new, |m| m.faces.clone()),
                 turns: entry.rotation,
             }
         };
@@ -1641,6 +1645,10 @@ impl App {
             (Key::plus | Key::equal | Key::KP_Add, _) => self.resize_cells(1),
             (Key::minus | Key::KP_Subtract, _) => self.resize_cells(-1),
             (Key::i, _) => self.preview.toggle_info(),
+            (Key::b, _) => {
+                let on = self.preview.toggle_faces();
+                self.say(if on { "face boxes on" } else { "face boxes off" }, false);
+            }
             // At actual pixels the reorder keys pan instead.
             (Key::Left | Key::H, _) if shift && panning => self.preview.pan(-0.25, 0.0),
             (Key::Right | Key::L, _) if shift && panning => self.preview.pan(0.25, 0.0),

@@ -17,7 +17,17 @@ use crate::query::Query;
 /// Rows with `NULL` confidence are treated as `1.0` (always shown).
 pub const MIN_CONFIDENCE: f64 = 0.5;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A detected face bounding box in normalized `[0.0, 1.0]` image coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub person: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImageMeta {
     /// Recognised people (lowercase, deduplicated, sorted).
     pub people: Vec<String>,
@@ -29,6 +39,8 @@ pub struct ImageMeta {
     pub caption_lower: String,
     /// Total detected faces (including unnamed faces) above `MIN_CONFIDENCE`.
     pub face_count: usize,
+    /// Detected face boxes (when stored with coordinates by `omapicd`).
+    pub faces: Vec<FaceBox>,
 }
 
 impl ImageMeta {
@@ -136,6 +148,13 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
     out
 }
 
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else { return false };
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .is_some_and(|rows| rows.flatten().any(|name| name == col))
+}
+
 fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, out: &mut HashMap<PathBuf, ImageMeta>) {
     let ids: Vec<i64> = id_to_path.keys().copied().collect();
     let placeholders = vec!["?"; ids.len()].join(",");
@@ -163,24 +182,52 @@ fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, ou
         }
     }
 
+    let not_face_filter = if has_column(conn, "image_faces", "not_a_face") {
+        "AND COALESCE(f.not_a_face, 0) = 0"
+    } else {
+        ""
+    };
+    let ignored_expr = if has_column(conn, "people", "ignored") {
+        "CASE WHEN COALESCE(p.ignored, 0) = 0 THEN p.name ELSE NULL END"
+    } else {
+        "p.name"
+    };
     let face_sql = format!(
-        "SELECT f.image_id, p.name \
+        "SELECT f.image_id, {ignored_expr}, f.x, f.y, f.w, f.h \
          FROM image_faces f \
          LEFT JOIN people p ON p.id = f.person_id \
-         WHERE f.image_id IN ({placeholders}) AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE}"
+         WHERE f.image_id IN ({placeholders}) \
+           AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} \
+           {not_face_filter}"
     );
     if let Ok(mut stmt) = conn.prepare(&face_sql) {
         if let Ok(rows) = stmt.query_map(params_from_iter(ids.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<f64>>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+            ))
         }) {
-            for (img_id, person) in rows.flatten() {
+            for (img_id, person, x, y, w, h) in rows.flatten() {
                 if let Some(path) = id_to_path.get(&img_id) {
                     if let Some(meta) = out.get_mut(path) {
                         meta.face_count += 1;
-                        if let Some(name) = person {
-                            let norm = name.trim().to_lowercase();
-                            if !norm.is_empty() {
-                                meta.people.push(norm);
+                        let norm = person.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+                        if let Some(ref name) = norm {
+                            meta.people.push(name.clone());
+                        }
+                        if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+                            if w > 0.0 && h > 0.0 {
+                                meta.faces.push(FaceBox {
+                                    x: x as f32,
+                                    y: y as f32,
+                                    w: w as f32,
+                                    h: h as f32,
+                                    person: norm,
+                                });
                             }
                         }
                     }
@@ -244,11 +291,21 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
                 }
             }
         }
+        let not_face_filter = if has_column(&conn, "image_faces", "not_a_face") {
+            "AND COALESCE(f.not_a_face, 0) = 0"
+        } else {
+            ""
+        };
+        let ignored_expr = if has_column(&conn, "people", "ignored") {
+            "CASE WHEN COALESCE(p.ignored, 0) = 0 THEN p.name ELSE NULL END"
+        } else {
+            "p.name"
+        };
         let face_sql = format!(
-            "SELECT f.image_id, p.name \
+            "SELECT f.image_id, {ignored_expr} \
              FROM image_faces f \
              LEFT JOIN people p ON p.id = f.person_id \
-             WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE}"
+             WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter}"
         );
         if let Ok(mut stmt) = conn.prepare(&face_sql) {
             if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))) {
@@ -289,10 +346,20 @@ pub fn library_facets(db_path: &Path) -> Vec<Facet> {
         return Vec::new();
     };
     let mut facets = Vec::new();
+    let not_face_filter = if has_column(&conn, "image_faces", "not_a_face") {
+        "AND COALESCE(f.not_a_face, 0) = 0"
+    } else {
+        ""
+    };
+    let ignored_filter = if has_column(&conn, "people", "ignored") {
+        "AND COALESCE(p.ignored, 0) = 0"
+    } else {
+        ""
+    };
     let people_sql = format!(
         "SELECT p.name, COUNT(DISTINCT f.image_id) as c \
          FROM image_faces f JOIN people p ON p.id = f.person_id \
-         WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} \
+         WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter} {ignored_filter} \
          GROUP BY p.id ORDER BY c DESC, p.name ASC LIMIT 100"
     );
     if let Ok(mut stmt) = conn.prepare(&people_sql) {

@@ -1009,6 +1009,7 @@ mod tests {
                 caption: "Sunny day".into(),
                 caption_lower: "sunny day".into(),
                 face_count: 2,
+                faces: Vec::new(),
             },
         );
         map.insert(
@@ -1019,6 +1020,7 @@ mod tests {
                 caption: "Winter".into(),
                 caption_lower: "winter".into(),
                 face_count: 1,
+                faces: Vec::new(),
             },
         );
         s.apply_metadata(&map);

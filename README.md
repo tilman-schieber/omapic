@@ -180,6 +180,7 @@ nothing is gone for good.
 | `z` | actual pixels at the pointer; drag or `Shift`+arrows / `H J K L` pan; the position is kept from image to image |
 | `r` / `R` | rotate right / left — in the session only, until saved from the palette |
 | `i` | file, camera and AI metadata (caption, `@people`, `#tags`) under the preview |
+| `b` | toggle detected face bounding boxes & `@person` labels over the preview |
 | `f` | file names under thumbnails |
 | `+` / `-` | larger / smaller thumbnails |
 
@@ -323,6 +324,39 @@ CREATE TABLE image_faces (
     confidence REAL DEFAULT 1.0
 );
 ```
+
+### AI tagging daemon (`omapicd`)
+
+The repository includes `omapicd`, a native Rust background indexer that
+populates `~/.local/share/omapic/index.db` in two stages:
+
+1. **Stage 1 (fast ONNX via `ort` + CUDA/CPU)**: InsightFace SCRFD face
+   detection + 5-point alignment + ArcFace 512-dim recognition & clustering +
+   SigLIP 2 zero-shot theme tagging.
+2. **Stage 2 (local Ollama VLM, default `qwen3-vl:8b`)**: concise captions and
+   open-ended keyword tags.
+
+```bash
+cargo install --path omapicd          # → ~/.cargo/bin/omapicd
+omapicd models pull                   # downloads SCRFD, ArcFace, SigLIP 2 ONNX
+ollama pull qwen3-vl:8b               # optional Stage 2 VLM (skip with --fast)
+
+omapicd scan ~/Pictures               # one-shot index (Stage 1 + Stage 2)
+omapicd watch ~/Pictures              # continuous inotify daemon
+omapicd status                        # index progress & counts
+```
+
+Or run `omapicd` as a systemd user service (`pkg/omapicd.service`).
+
+**Naming people & flagging false positives**:
+- In `omapic`, filter `@person_01` (`Ctrl+Shift+F`), press `b` to inspect face
+  boxes, and run `:` → *Rename / merge person…* to name them `@alice`.
+- To fix false positives, bin the wrong photos (e.g. `9`), switch to `Alt+9`,
+  and run `:` → *Reject person from workspace…*, *Reassign person in
+  workspace…*, *Mark faces in workspace as not a face…*, or *Reject AI tag from
+  workspace…*. Rejections are stored permanently in SQLite so future scans and
+  reclusters never bring them back, and centroids are immediately recomputed.
+- The same actions are available on the CLI: `omapicd people list|rename|reject|reassign|not-a-face|ignore|recluster` and `omapicd tags reject`.
 
 ### Rotation
 

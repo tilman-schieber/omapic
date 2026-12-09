@@ -505,6 +505,7 @@ mod tests {
             caption: caption.to_string(),
             caption_lower: caption.to_lowercase(),
             face_count: faces,
+            faces: Vec::new(),
         }
     }
 

@@ -1,0 +1,253 @@
+mod cluster;
+mod db;
+mod faces;
+mod models;
+mod pipeline;
+mod siglip;
+mod vlm;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use crate::db::{Db, default_db_path};
+use crate::models::ModelPaths;
+use crate::pipeline::RunOptions;
+
+#[derive(Parser)]
+#[command(name = "omapicd", about = "Background AI tagging & facial recognition daemon for omapic")]
+struct Cli {
+    /// Override SQLite database path (default: $OMAPIC_DB or ~/.local/share/omapic/index.db)
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    /// Override ONNX models directory (default: ~/.local/share/omapic/models)
+    #[arg(long, global = true)]
+    models_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Download or manage Stage 1 ONNX models (SCRFD, ArcFace, SigLIP 2)
+    Models {
+        #[command(subcommand)]
+        action: ModelsCmd,
+    },
+    /// One-shot index of one or more folders (Stage 1 ONNX + Stage 2 Ollama VLM)
+    Scan {
+        /// Directories or image files to scan
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Stage 1 only (faces + SigLIP tags), skip Ollama VLM captioning
+        #[arg(long)]
+        fast: bool,
+        /// Force CPU execution for ONNX Runtime (disable CUDA)
+        #[arg(long)]
+        cpu: bool,
+        /// Remove index rows for files that no longer exist on disk
+        #[arg(long)]
+        prune: bool,
+        /// Ollama VLM model name (default: qwen3-vl:8b or $OMAPICD_MODEL)
+        #[arg(long)]
+        model: Option<String>,
+        /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
+        #[arg(long)]
+        ollama_url: Option<String>,
+    },
+    /// Continuously watch folders with inotify and index new photos in the background
+    Watch {
+        /// Directories to watch recursively
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Stage 1 only (faces + SigLIP tags), skip Ollama VLM captioning
+        #[arg(long)]
+        fast: bool,
+        /// Force CPU execution for ONNX Runtime (disable CUDA)
+        #[arg(long)]
+        cpu: bool,
+        /// Ollama VLM model name (default: qwen3-vl:8b or $OMAPICD_MODEL)
+        #[arg(long)]
+        model: Option<String>,
+        /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
+        #[arg(long)]
+        ollama_url: Option<String>,
+    },
+    /// Show index statistics (image counts, stages, people, tags, rejections)
+    Status,
+    /// Manage recognised people, face clusters, and false-positive rejections
+    People {
+        #[command(subcommand)]
+        action: PeopleCmd,
+    },
+    /// Manage AI tag rejections
+    Tags {
+        #[command(subcommand)]
+        action: TagsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// Download SCRFD, ArcFace, and SigLIP 2 ONNX models
+    Pull,
+}
+
+#[derive(Subcommand)]
+enum PeopleCmd {
+    /// List named people and unnamed face clusters
+    List,
+    /// Rename a cluster (e.g. `person_01` -> `alice`) or merge into an existing person
+    Rename { old: String, new: String },
+    /// Permanently reject a person on the given image paths (flags false positives)
+    Reject {
+        person: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Reassign faces on the given image paths to a person (locks identity & rejects old)
+    Reassign {
+        /// Optional current person to reassign from (required on multi-face photos)
+        #[arg(long)]
+        from: Option<String>,
+        to: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Mark detected faces on the given paths as non-faces (statues, posters, hallucinations)
+    NotAFace {
+        /// Optional person filter so only faces assigned to this person are marked
+        #[arg(long)]
+        person: Option<String>,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Hide a background/stranger cluster from matching and autocomplete
+    Ignore {
+        person: String,
+        /// Un-ignore a previously ignored person
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Re-run face matching and clustering
+    Recluster {
+        /// Rebuild all unlocked unnamed `person_NN` clusters from scratch
+        #[arg(long)]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TagsCmd {
+    /// Permanently reject an AI tag on the given image paths
+    Reject {
+        tag: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("omapicd: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let db_path = default_db_path(cli.db.as_deref());
+    let model_paths = ModelPaths::resolve(cli.models_dir.as_deref());
+
+    match cli.command {
+        Cmd::Models { action: ModelsCmd::Pull } => models::pull_all(&model_paths),
+        Cmd::Scan { dirs, fast, cpu, prune, model, ollama_url } => {
+            let mut db = Db::open(&db_path)?;
+            let opts = RunOptions { fast_only: fast, use_cuda: !cpu, prune, ollama_url, vlm_model: model };
+            pipeline::scan(&mut db, &model_paths, &dirs, &opts)
+        }
+        Cmd::Watch { dirs, fast, cpu, model, ollama_url } => {
+            let mut db = Db::open(&db_path)?;
+            let opts = RunOptions { fast_only: fast, use_cuda: !cpu, prune: false, ollama_url, vlm_model: model };
+            pipeline::watch(&mut db, &model_paths, &dirs, &opts)
+        }
+        Cmd::Status => {
+            let db = Db::open(&db_path)?;
+            let s = db.status()?;
+            println!("Database: {}", db_path.display());
+            println!("  images:     {} (stage 1: {}, stage 2 VLM: {})", s.total_images, s.stage1_done, s.stage2_done);
+            println!(
+                "  faces:      {} ({} named people, {} unnamed clusters)",
+                s.total_faces, s.named_people, s.unnamed_clusters
+            );
+            println!("  tags:       {} distinct", s.total_tags);
+            println!("  rejections: {}", s.rejections);
+            println!(
+                "  models:     faces={} siglip={}",
+                if model_paths.has_faces() { "ready" } else { "missing" },
+                if model_paths.has_siglip() { "ready" } else { "missing" },
+            );
+            Ok(())
+        }
+        Cmd::People { action } => {
+            let mut db = Db::open(&db_path)?;
+            match action {
+                PeopleCmd::List => {
+                    let people = db.list_people()?;
+                    if people.is_empty() {
+                        println!("No people clustered yet.");
+                        return Ok(());
+                    }
+                    for p in people {
+                        let flag = if p.ignored { " [ignored]" } else { "" };
+                        let sample = p.sample_path.as_deref().unwrap_or("-");
+                        println!("@{:<20} {:>5} photos{flag}   {sample}", p.name, p.count);
+                    }
+                    Ok(())
+                }
+                PeopleCmd::Rename { old, new } => {
+                    let msg = cluster::rename_or_merge(&mut db, &old, &new)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                PeopleCmd::Reject { person, paths } => {
+                    let n = cluster::reject_person(&mut db, &person, &paths)?;
+                    println!("rejected @{} on {n} face(s)", db::normalize_person(&person));
+                    Ok(())
+                }
+                PeopleCmd::Reassign { from, to, paths } => {
+                    let n = cluster::reassign_person(&mut db, from.as_deref(), &to, &paths)?;
+                    println!("reassigned {n} face(s) → @{}", db::normalize_person(&to));
+                    Ok(())
+                }
+                PeopleCmd::NotAFace { person, paths } => {
+                    let n = cluster::mark_not_a_face(&mut db, person.as_deref(), &paths)?;
+                    println!("marked {n} detection(s) as not-a-face");
+                    Ok(())
+                }
+                PeopleCmd::Ignore { person, undo } => {
+                    let msg = cluster::ignore_person(&mut db, &person, !undo)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                PeopleCmd::Recluster { full } => {
+                    let (matched, clusters) = cluster::recluster(&mut db, full)?;
+                    println!("recluster complete: {matched} matched, {clusters} new clusters");
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Tags { action: TagsCmd::Reject { tag, paths } } => {
+            let mut db = Db::open(&db_path)?;
+            let n = db.reject_tag(&tag, &paths)?;
+            println!("rejected #{} on {n} image(s)", tag.trim().trim_start_matches('#').to_lowercase());
+            Ok(())
+        }
+    }
+}

@@ -27,6 +27,11 @@ enum Command {
     SaveRotations,
     Shell,
     Trash,
+    RejectPerson,
+    ReassignPerson,
+    RenamePerson,
+    NotAFace,
+    RejectTag,
     OpenFolder,
     Unbin,
     Help,
@@ -45,6 +50,11 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Save rotations to files…", Command::SaveRotations),
     ("Run shell command on workspace…", Command::Shell),
     ("Move workspace to trash…", Command::Trash),
+    ("Reject person from workspace… (false positive)", Command::RejectPerson),
+    ("Reassign person in workspace…", Command::ReassignPerson),
+    ("Rename / merge person…", Command::RenamePerson),
+    ("Mark faces in workspace as not a face…", Command::NotAFace),
+    ("Reject AI tag from workspace…", Command::RejectTag),
     ("Open containing folder", Command::OpenFolder),
     ("Remove selected image from workspace", Command::Unbin),
     ("Keyboard shortcuts", Command::Help),
@@ -152,6 +162,11 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::ContactSheet => contact_sheet(&app).await,
         Command::SaveRotations => save_rotations(&app).await,
         Command::Trash => trash(&app).await,
+        Command::RejectPerson => reject_person(&app).await,
+        Command::ReassignPerson => reassign_person(&app).await,
+        Command::RenamePerson => rename_person(&app).await,
+        Command::NotAFace => not_a_face(&app).await,
+        Command::RejectTag => reject_tag(&app).await,
         Command::OpenFolder => open_folder(&app),
         Command::Unbin => {
             app.assign(None);
@@ -650,4 +665,216 @@ fn open_folder(app: &Rc<App>) -> Outcome {
         |_| {},
     );
     Ok(Some(format!("opened folder of {}", app.selected_name().unwrap_or_default())))
+}
+
+// ── AI index feedback commands (delegated to `omapicd`) ──────────────────
+
+/// Infer a person name from the active `@person` filter or the selected photo.
+fn suggested_person(app: &Rc<App>) -> String {
+    let session = app.session.borrow();
+    if let Some(tok) = session
+        .filter()
+        .raw
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('@'))
+        .map(|s| s.trim_matches(|c: char| matches!(c, '"' | ',' | ')' | '(')).to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return tok;
+    }
+    session
+        .selected()
+        .and_then(|id| session.image(id).meta.as_ref())
+        .and_then(|m| m.people.first().cloned())
+        .unwrap_or_default()
+}
+
+fn suggested_tag(app: &Rc<App>) -> String {
+    let session = app.session.borrow();
+    if let Some(tok) = session
+        .filter()
+        .raw
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('#'))
+        .map(|s| s.trim_matches(|c: char| matches!(c, '"' | ',' | ')' | '(')).to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return tok;
+    }
+    session
+        .selected()
+        .and_then(|id| session.image(id).meta.as_ref())
+        .and_then(|m| m.tags.first().cloned())
+        .unwrap_or_default()
+}
+
+async fn run_omapicd(app: &Rc<App>, args: Vec<String>) -> Result<String, String> {
+    let db = app.db_path().cloned();
+    gio::spawn_blocking(move || {
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("omapicd")))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("omapicd"));
+        let mut cmd = std::process::Command::new(&bin);
+        if let Some(db) = db {
+            cmd.arg("--db").arg(db);
+        }
+        cmd.args(&args);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("cannot run omapicd ({e}); install with `cargo install --path omapicd`"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() { format!("omapicd exited with {}", out.status) } else { err })
+        }
+    })
+    .await
+    .map_err(|_| "omapicd task crashed".to_string())?
+}
+
+async fn reject_person(app: &Rc<App>) -> Outcome {
+    let files = app.visible_files();
+    if files.is_empty() {
+        return Err(format!("{} is empty", app.view_name()));
+    }
+    let default = suggested_person(app);
+    let title = format!("Reject person from {} ({} files) — permanently flags false positives", app.view_name(), files.len());
+    let Some(person) = app.palette.ask(&title, &default, false).await else { return Ok(None) };
+    let person = person.trim().trim_start_matches('@').to_lowercase();
+    if person.is_empty() {
+        return Ok(None);
+    }
+    let question = format!("Permanently flag @{} as false positive on {} file(s)?", person, files.len());
+    if app.palette.confirm(&question, &name_list(&files), false).await != Some(true) {
+        return Ok(None);
+    }
+    let mut args = vec!["people".into(), "reject".into(), person];
+    args.extend(files.iter().map(|(_, p)| p.display().to_string()));
+    let msg = run_omapicd(app, args).await?;
+    app.load_metadata();
+    Ok(Some(msg))
+}
+
+async fn reassign_person(app: &Rc<App>) -> Outcome {
+    let files = app.visible_files();
+    if files.is_empty() {
+        return Err(format!("{} is empty", app.view_name()));
+    }
+    let default_from = suggested_person(app);
+    let from_title = "Reassign FROM which person? (leave blank for single-face photos)";
+    let Some(from) = app.palette.ask(from_title, &default_from, false).await else { return Ok(None) };
+    let from = from.trim().trim_start_matches('@').to_lowercase();
+    let to_title = format!("Reassign faces in {} ({} files) TO person", app.view_name(), files.len());
+    let Some(to) = app.palette.ask(&to_title, "", false).await else { return Ok(None) };
+    let to = to.trim().trim_start_matches('@').to_lowercase();
+    if to.is_empty() {
+        return Ok(None);
+    }
+    let question = if from.is_empty() {
+        format!("Assign single-face photos in {} ({} files) to @{to}?", app.view_name(), files.len())
+    } else {
+        format!("Reassign @{from} → @{to} on {} file(s) (and reject @{from})?", files.len())
+    };
+    if app.palette.confirm(&question, &name_list(&files), false).await != Some(true) {
+        return Ok(None);
+    }
+    let mut args = vec!["people".into(), "reassign".into()];
+    if !from.is_empty() {
+        args.push("--from".into());
+        args.push(from);
+    }
+    args.push(to);
+    args.extend(files.iter().map(|(_, p)| p.display().to_string()));
+    let msg = run_omapicd(app, args).await?;
+    app.load_metadata();
+    Ok(Some(msg))
+}
+
+async fn rename_person(app: &Rc<App>) -> Outcome {
+    let default_old = suggested_person(app);
+    let Some(old) = app.palette.ask("Rename / merge person — current name", &default_old, false).await else {
+        return Ok(None);
+    };
+    let old = old.trim().trim_start_matches('@').to_lowercase();
+    if old.is_empty() {
+        return Ok(None);
+    }
+    let Some(new) = app.palette.ask(&format!("New name for @{old} (existing name merges)"), "", false).await else {
+        return Ok(None);
+    };
+    let new = new.trim().trim_start_matches('@').to_lowercase();
+    if new.is_empty() {
+        return Ok(None);
+    }
+    let question = format!("Rename / merge @{old} → @{new} across the entire index?");
+    if app.palette.ask_yes_no(&question, false).await != Some(true) {
+        return Ok(None);
+    }
+    let msg = run_omapicd(app, vec!["people".into(), "rename".into(), old.clone(), new.clone()]).await?;
+    // If the active filter mentions `@old`, update it to `@new` so the view stays populated.
+    let updated_filter = {
+        let session = app.session.borrow();
+        let raw = &session.filter().raw;
+        if raw.contains(&format!("@{old}")) {
+            Some(raw.replace(&format!("@{old}"), &format!("@{new}")))
+        } else {
+            None
+        }
+    };
+    if let Some(raw) = updated_filter {
+        app.session.borrow_mut().set_filter(Query::parse(&raw));
+    }
+    app.load_metadata();
+    Ok(Some(msg))
+}
+
+async fn not_a_face(app: &Rc<App>) -> Outcome {
+    let files = app.visible_files();
+    if files.is_empty() {
+        return Err(format!("{} is empty", app.view_name()));
+    }
+    let default_person = suggested_person(app);
+    let person_title = "Only mark detections assigned to this person? (leave blank for ALL detections in shown files)";
+    let Some(person) = app.palette.ask(person_title, &default_person, false).await else { return Ok(None) };
+    let person = person.trim().trim_start_matches('@').to_lowercase();
+    let scope = if person.is_empty() { "all faces".into() } else { format!("@{person} detections") };
+    let question = format!("Permanently mark {scope} in {} ({} files) as not-a-face?", app.view_name(), files.len());
+    if app.palette.confirm(&question, &name_list(&files), false).await != Some(true) {
+        return Ok(None);
+    }
+    let mut args = vec!["people".into(), "not-a-face".into()];
+    if !person.is_empty() {
+        args.push("--person".into());
+        args.push(person);
+    }
+    args.extend(files.iter().map(|(_, p)| p.display().to_string()));
+    let msg = run_omapicd(app, args).await?;
+    app.load_metadata();
+    Ok(Some(msg))
+}
+
+async fn reject_tag(app: &Rc<App>) -> Outcome {
+    let files = app.visible_files();
+    if files.is_empty() {
+        return Err(format!("{} is empty", app.view_name()));
+    }
+    let default = suggested_tag(app);
+    let title = format!("Reject AI tag from {} ({} files) — permanently hides it", app.view_name(), files.len());
+    let Some(tag) = app.palette.ask(&title, &default, false).await else { return Ok(None) };
+    let tag = tag.trim().trim_start_matches('#').to_lowercase();
+    if tag.is_empty() {
+        return Ok(None);
+    }
+    let question = format!("Permanently reject #{tag} on {} file(s)?", files.len());
+    if app.palette.confirm(&question, &name_list(&files), false).await != Some(true) {
+        return Ok(None);
+    }
+    let mut args = vec!["tags".into(), "reject".into(), tag];
+    args.extend(files.iter().map(|(_, p)| p.display().to_string()));
+    let msg = run_omapicd(app, args).await?;
+    app.load_metadata();
+    Ok(Some(msg))
 }

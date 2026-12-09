@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{cairo, gdk, gio, glib};
 
+use crate::meta::FaceBox;
 use crate::model::ImageId;
 use crate::thumbs;
 
@@ -33,6 +34,8 @@ pub struct Shot {
     pub label: String,
     /// Optional AI metadata summary line (caption · @people · #tags).
     pub meta_line: String,
+    /// Detected face boxes (normalized `[0, 1]` coordinates).
+    pub faces: Vec<FaceBox>,
     /// Pending rotation, quarter turns clockwise.
     pub turns: u8,
 }
@@ -51,6 +54,7 @@ pub struct Preview {
     // Primary (or right-hand B) pane
     scroller: gtk::ScrolledWindow,
     picture: gtk::Picture,
+    face_overlay: gtk::DrawingArea,
     caption: gtk::Label,
     info: gtk::Label,
     meta_info: gtk::Label,
@@ -59,15 +63,18 @@ pub struct Preview {
     ref_sep: gtk::Separator,
     ref_scroller: gtk::ScrolledWindow,
     ref_picture: gtk::Picture,
+    ref_face_overlay: gtk::DrawingArea,
     ref_caption: gtk::Label,
     ref_info: gtk::Label,
     ref_meta_info: gtk::Label,
 
     info_visible: Cell<bool>,
+    show_faces: Cell<bool>,
 
     target: Cell<Option<ImageId>>,
     target_path: RefCell<PathBuf>,
     target_label: RefCell<String>,
+    target_faces: RefCell<Vec<FaceBox>>,
     target_turns: Cell<u8>,
     has_full: Cell<bool>,
 
@@ -111,7 +118,14 @@ impl Preview {
                 .vexpand(true)
                 .hexpand(true)
                 .build();
-            let scroller = gtk::ScrolledWindow::builder().child(&picture).vexpand(true).hexpand(true).build();
+            let face_overlay = gtk::DrawingArea::builder()
+                .can_target(false)
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+            let pic_overlay = gtk::Overlay::builder().child(&picture).hexpand(true).vexpand(true).build();
+            pic_overlay.add_overlay(&face_overlay);
+            let scroller = gtk::ScrolledWindow::builder().child(&pic_overlay).vexpand(true).hexpand(true).build();
             let caption = gtk::Label::builder()
                 .ellipsize(gtk::pango::EllipsizeMode::Middle)
                 .css_classes(["caption"])
@@ -132,17 +146,18 @@ impl Preview {
             pane.append(&caption);
             pane.append(&info);
             pane.append(&meta_info);
-            (pane, scroller, picture, caption, info, meta_info)
+            (pane, scroller, picture, face_overlay, caption, info, meta_info)
         };
 
-        let (ref_pane, ref_scroller, ref_picture, ref_caption, ref_info, ref_meta_info) = make_pane();
+        let (ref_pane, ref_scroller, ref_picture, ref_face_overlay, ref_caption, ref_info, ref_meta_info) =
+            make_pane();
         ref_pane.set_visible(false);
         let ref_sep = gtk::Separator::builder()
             .orientation(gtk::Orientation::Vertical)
             .visible(false)
             .css_classes(["compare-sep"])
             .build();
-        let (main_pane, scroller, picture, caption, info, meta_info) = make_pane();
+        let (main_pane, scroller, picture, face_overlay, caption, info, meta_info) = make_pane();
 
         root.append(&ref_pane);
         root.append(&ref_sep);
@@ -152,6 +167,7 @@ impl Preview {
             root,
             scroller,
             picture,
+            face_overlay,
             caption,
             info,
             meta_info,
@@ -159,13 +175,16 @@ impl Preview {
             ref_sep,
             ref_scroller,
             ref_picture,
+            ref_face_overlay,
             ref_caption,
             ref_info,
             ref_meta_info,
             info_visible: Cell::new(false),
+            show_faces: Cell::new(false),
             target: Cell::new(None),
             target_path: RefCell::default(),
             target_label: RefCell::default(),
+            target_faces: RefCell::default(),
             target_turns: Cell::new(0),
             has_full: Cell::new(false),
             ref_shot: RefCell::default(),
@@ -183,6 +202,7 @@ impl Preview {
             loading: RefCell::default(),
         });
         preview.connect_panning();
+        preview.connect_face_draw();
         preview
     }
 
@@ -276,6 +296,46 @@ impl Preview {
         self.ref_meta_info.set_visible(visible && !self.ref_meta_info.label().is_empty());
     }
 
+    /// `b`: toggle detected face bounding boxes & labels over the preview.
+    pub fn toggle_faces(&self) -> bool {
+        let on = !self.show_faces.get();
+        self.show_faces.set(on);
+        self.face_overlay.queue_draw();
+        self.ref_face_overlay.queue_draw();
+        on
+    }
+
+    fn connect_face_draw(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.face_overlay.set_draw_func(move |_, cr, w, h| {
+            let Some(this) = weak.upgrade() else { return };
+            if !this.show_faces.get() {
+                return;
+            }
+            let faces = this.target_faces.borrow();
+            if faces.is_empty() {
+                return;
+            }
+            let dims = this.target.get().and_then(|id| this.dimensions(id));
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.picture, &faces, this.target_turns.get());
+        });
+
+        let weak = Rc::downgrade(self);
+        self.ref_face_overlay.set_draw_func(move |_, cr, w, h| {
+            let Some(this) = weak.upgrade() else { return };
+            if !this.show_faces.get() {
+                return;
+            }
+            let ref_shot = this.ref_shot.borrow();
+            let Some(shot) = ref_shot.as_ref() else { return };
+            if shot.faces.is_empty() {
+                return;
+            }
+            let dims = this.ref_dimensions(shot);
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &shot.faces, shot.turns);
+        });
+    }
+
     fn set_meta_line(&self, label: &gtk::Label, text: &str) {
         label.set_label(text);
         label.set_visible(self.info_visible.get() && !text.is_empty());
@@ -315,6 +375,7 @@ impl Preview {
         self.ref_sep.set_visible(true);
         self.root.set_homogeneous(true);
         self.set_meta_line(&self.ref_meta_info, &shot.meta_line);
+        self.ref_face_overlay.queue_draw();
         self.refresh_main_caption();
         if same {
             self.set_ref_caption(&shot.label, self.cached_dimensions_for(shot.id, shot.turns));
@@ -524,6 +585,8 @@ impl Preview {
         self.caption.set_label("");
         self.info.set_label("");
         self.set_meta_line(&self.meta_info, "");
+        self.target_faces.borrow_mut().clear();
+        self.face_overlay.queue_draw();
         self.layout();
     }
 
@@ -544,6 +607,8 @@ impl Preview {
     /// `neighbours` are decoded ahead once the shot itself is on screen.
     pub fn show(self: &Rc<Self>, shot: Shot, placeholder: Option<gdk::Texture>, neighbours: Vec<Shot>) {
         self.set_meta_line(&self.meta_info, &shot.meta_line);
+        self.target_faces.replace(shot.faces.clone());
+        self.face_overlay.queue_draw();
         if self.wants(shot.id, shot.turns) {
             self.target_label.replace(shot.label.clone());
             self.set_main_caption(&shot.label, self.cached_dimensions(shot.id));
@@ -736,6 +801,79 @@ impl Preview {
             text.push_str(&format!("  ·  {w}×{h}"));
         }
         self.ref_caption.set_label(&text);
+    }
+}
+
+/// Draw crisp face bounding boxes & `@person` labels aligned to the rendered image.
+fn draw_face_boxes(
+    cr: &cairo::Context,
+    area_w: f64,
+    area_h: f64,
+    dims: Option<(i32, i32)>,
+    picture: &gtk::Picture,
+    faces: &[FaceBox],
+    turns: u8,
+) {
+    let Some((iw, ih)) = dims.filter(|&(w, h)| w > 0 && h > 0) else { return };
+    let (iw, ih) = (iw as f64, ih as f64);
+    let scale = match picture.content_fit() {
+        gtk::ContentFit::ScaleDown => (area_w / iw).min(area_h / ih).min(1.0),
+        _ => (area_w / iw).min(area_h / ih),
+    };
+    let (draw_w, draw_h) = (iw * scale, ih * scale);
+    let ox = (area_w - draw_w) / 2.0;
+    let oy = (area_h - draw_h) / 2.0;
+
+    cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(12.0);
+    cr.set_line_width(2.0);
+
+    for face in faces {
+        let (nx, ny, nw, nh) = rotate_box(face.x as f64, face.y as f64, face.w as f64, face.h as f64, turns % 4);
+        let x = ox + nx * draw_w;
+        let y = oy + ny * draw_h;
+        let w = nw * draw_w;
+        let h = nh * draw_h;
+
+        // Shadow outline for legibility on bright photos, then crisp foreground box.
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.75);
+        cr.rectangle(x - 1.0, y - 1.0, w + 2.0, h + 2.0);
+        let _ = cr.stroke();
+
+        if face.person.is_some() {
+            cr.set_source_rgba(0.45, 0.85, 1.0, 0.95);
+        } else {
+            cr.set_source_rgba(0.95, 0.80, 0.35, 0.90);
+        }
+        cr.rectangle(x, y, w, h);
+        let _ = cr.stroke();
+
+        let tag = match &face.person {
+            Some(name) => format!("@{name}"),
+            None => "?".into(),
+        };
+        if let Ok(ext) = cr.text_extents(&tag) {
+            let pad_x = 5.0;
+            let pad_y = 3.0;
+            let bw = ext.width() + pad_x * 2.0;
+            let bh = ext.height() + pad_y * 2.0;
+            let ly = if y - bh - 2.0 >= 0.0 { y - bh - 2.0 } else { y + 2.0 };
+            cr.set_source_rgba(0.08, 0.08, 0.10, 0.82);
+            cr.rectangle(x, ly, bw, bh);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.96, 0.97, 0.99, 0.98);
+            cr.move_to(x + pad_x - ext.x_bearing(), ly + pad_y - ext.y_bearing());
+            let _ = cr.show_text(&tag);
+        }
+    }
+}
+
+fn rotate_box(x: f64, y: f64, w: f64, h: f64, turns: u8) -> (f64, f64, f64, f64) {
+    match turns % 4 {
+        1 => (1.0 - (y + h), x, h, w),
+        2 => (1.0 - (x + w), 1.0 - (y + h), w, h),
+        3 => (y, 1.0 - (x + w), h, w),
+        _ => (x, y, w, h),
     }
 }
 
