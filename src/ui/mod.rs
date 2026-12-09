@@ -63,7 +63,6 @@ const HELP: &str = "\
 <b>i</b>                  file, camera and AI metadata under the preview
 <b>b</b>                  face bounding boxes on the preview (click any box to name/reject)
 <b>ctrl+o</b>             quick directory navigator (new session)
-<b>alt+o</b>              recently visited folders
 <b>ctrl+shift+o</b>       add a folder to what is shown (or drop files on the window)
 <b>[</b>  <b>]</b>               previous / next sibling folder
 <b>:</b>  <b>ctrl+k</b>          commands
@@ -1641,9 +1640,6 @@ impl App {
             (Key::a, _) if alt && !ctrl => self.show_workspace(0),
             (Key::m, _) if alt && !ctrl => self.show_workspace(MARKED),
             (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
-            (Key::o, _) if alt && !ctrl => {
-                glib::spawn_future_local(commands::run_recent(self.clone()));
-            }
             (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
             (Key::a, _) if ctrl && !alt => self.select_all(),
             (Key::f, _) if ctrl && !alt => {

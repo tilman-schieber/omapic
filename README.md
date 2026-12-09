@@ -187,8 +187,7 @@ nothing is gone for good.
 
 | Act | |
 |---|---|
-| `Ctrl+O` | quick directory navigator (new session) |
-| `Alt+O` | recently visited folders (persisted across runs) |
+| `Ctrl+O` | quick directory navigator with remembered recent folders (new session) |
 | `Ctrl+Shift+O` | add a folder to what is shown |
 | `:` or `Ctrl+K` | command palette |
 | `!` | shell command on the images shown |

@@ -21,7 +21,6 @@ use crate::{history, shell};
 #[derive(Clone, Copy)]
 enum Command {
     Open,
-    RecentFolders,
     Add,
     SearchLibrary,
     NamePeople,
@@ -43,7 +42,6 @@ enum Command {
 
 const COMMANDS: &[(&str, Command)] = &[
     ("Open folder… (new session)", Command::Open),
-    ("Recent folders… (new session)", Command::RecentFolders),
     ("Add folder to what is shown…", Command::Add),
     ("Search indexed library… (new session)", Command::SearchLibrary),
     ("Name people (face clusters)…", Command::NamePeople),
@@ -79,11 +77,6 @@ pub async fn run(app: Rc<App>, index: usize) {
 /// `Ctrl+O`, and what an empty window starts with.
 pub async fn run_open(app: Rc<App>) {
     execute(app, Command::Open).await;
-}
-
-/// `Alt+O`: recently visited folders.
-pub async fn run_recent(app: Rc<App>) {
-    execute(app, Command::RecentFolders).await;
 }
 
 /// `Ctrl+Shift+O`.
@@ -209,7 +202,6 @@ pub async fn confirm_quit(app: Rc<App>) {
 async fn execute(app: Rc<App>, command: Command) {
     let result = match command {
         Command::Open => open(&app).await,
-        Command::RecentFolders => recent_folders(&app).await,
         Command::Add => add(&app).await,
         Command::SearchLibrary => search_library(&app).await,
         Command::NamePeople => name_people(&app).await,
@@ -393,34 +385,8 @@ async fn open(app: &Rc<App>) -> Outcome {
         return Ok(None);
     };
     let (typed, suffix_recursive) = crate::cli::split_recursive(&choice.path);
-    let recursive = choice.recursive || suffix_recursive;
+    let mut recursive = choice.recursive || suffix_recursive;
     let path = fsops::expand(typed);
-    open_path(app, path, recursive).await
-}
-
-/// `Alt+O`: fuzzy picker over recently visited folders (persisted across runs).
-async fn recent_folders(app: &Rc<App>) -> Outcome {
-    let mut dirs = app.recent_dirs();
-    if dirs.is_empty() {
-        return Err("no recently visited folders yet".into());
-    }
-    // Put the folder we're already viewing at the bottom so Alt+O + Enter jumps back to the previous one.
-    let current = app.current_dir();
-    if let Some(pos) = dirs.iter().position(|d| d == &current) {
-        if dirs.len() > 1 {
-            let cur = dirs.remove(pos);
-            dirs.push(cur);
-        }
-    }
-    let title = format!("Recent folders ({}) — starts a new session", dirs.len());
-    let Some(choice) = app.palette.ask_recent_dir(&title, dirs).await else {
-        return Ok(None);
-    };
-    let path = fsops::expand(&choice.path);
-    open_path(app, path, choice.recursive).await
-}
-
-async fn open_path(app: &Rc<App>, path: PathBuf, mut recursive: bool) -> Outcome {
     if !path.exists() {
         return Err(format!("no such folder: {}", path.display()));
     }
