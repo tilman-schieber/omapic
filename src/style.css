@@ -74,8 +74,10 @@ gridview.grid > child:selected .name { color: @om_foreground; }
 .preview.enlarged { padding: 0; background: @om_dark_background; }
 .preview .caption { padding-top: 8px; color: @om_muted; }
 .preview .info { padding-top: 3px; color: @om_muted; font-size: 8pt; }
+.preview .meta-info { padding-top: 2px; color: @om_foreground; font-size: 8.5pt; }
 .preview.enlarged .caption { padding: 6px 6px 0 6px; }
-.preview.enlarged .info { padding-bottom: 4px; }
+.preview.enlarged .info { padding-bottom: 2px; }
+.preview.enlarged .meta-info { padding-bottom: 4px; }
 .compare-sep { min-width: 1px; background: @om_lighter_background; }
 
 /* ── status line ──────────────────────────────────────── */
@@ -89,6 +91,8 @@ gridview.grid > child:selected .name { color: @om_foreground; }
 .status .ws:hover { background: @om_selection; color: @om_foreground; }
 .status .ws.marked { color: @om_accent; }
 .status .ws.active { color: @om_background; background: @om_accent; font-weight: bold; }
+.status .ws.filter-pill { color: @om_accent; border: 1px solid @om_accent; }
+.status .ws.filter-pill:hover { color: @om_background; background: @om_accent; }
 .status .folder { color: @om_muted; }
 .status .folder:hover { color: @om_foreground; }
 .status .info.manual { color: @om_foreground; }

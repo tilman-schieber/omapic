@@ -7,17 +7,20 @@ use std::rc::Rc;
 use gtk::gio;
 use gtk::prelude::GtkWindowExt;
 
+use super::palette::FilterSnapshot;
 use super::App;
 use crate::cli::file_name;
 use crate::fsops::{self, Op};
 use crate::montage::{self, ContactSheet};
-use crate::{history, shell};
+use crate::query::Query;
 use crate::theme::Theme;
+use crate::{history, meta, shell};
 
 #[derive(Clone, Copy)]
 enum Command {
     Open,
     Add,
+    SearchLibrary,
     Transfer(Op),
     Rename,
     ContactSheet,
@@ -32,6 +35,7 @@ enum Command {
 const COMMANDS: &[(&str, Command)] = &[
     ("Open folder… (new session)", Command::Open),
     ("Add folder to what is shown…", Command::Add),
+    ("Search indexed library… (new session)", Command::SearchLibrary),
     ("Move workspace to folder…", Command::Transfer(Op::Move)),
     ("Copy workspace to folder…", Command::Transfer(Op::Copy)),
     ("Symlink workspace into folder…", Command::Transfer(Op::Symlink)),
@@ -81,27 +85,49 @@ pub async fn step_sibling(app: Rc<App>, forward: bool) {
     }
 }
 
-/// `/`: fuzzy jump to an image in the current view with live preview.
-pub async fn run_jump(app: Rc<App>) {
-    let items = app.jump_entries();
-    if items.is_empty() {
-        app.say("nothing to jump to", false);
-        return;
-    }
-    let title = format!("Jump to image in {} ({} shown)", app.view_name(), items.len());
+/// `/` / `Ctrl+F` / `=`: live boolean filter over the active view with facet autocomplete.
+pub async fn run_filter(app: Rc<App>, seed_from_selected: bool) {
+    let previous = app.session.borrow().filter().clone();
+    let seed_id = if seed_from_selected { app.session.borrow().selected() } else { None };
+    let base_view = app.base_view_name();
+    let base_count = app.session.borrow().active_base_count();
     let weak = Rc::downgrade(&app);
     let chosen = app
         .palette
-        .ask_jump(&title, items, move |id| {
-            if let Some(app) = weak.upgrade() {
-                app.jump_preview(Some(id));
+        .ask_filter(&previous.raw, move |text| {
+            let query = Query::parse(text);
+            let Some(app) = weak.upgrade() else {
+                return FilterSnapshot { title: String::new(), facets: Vec::new() };
+            };
+            let (matched, facets) = {
+                let mut session = app.session.borrow_mut();
+                session.set_filter(query.clone());
+                session.facets_for(&query, seed_id)
+            };
+            app.sync();
+            let prefix = if seed_from_selected { "Filter (selected photo's tags first)" } else { "Filter" };
+            FilterSnapshot {
+                title: format!("{prefix} {base_view} — {matched} / {base_count}"),
+                facets,
             }
         })
         .await;
-    app.jump_preview(None);
-    if let Some(id) = chosen {
-        app.select_id(id);
+    match chosen {
+        Some(text) => {
+            let query = Query::parse(&text);
+            app.session.borrow_mut().set_filter(query);
+            app.sync();
+        }
+        None => {
+            app.session.borrow_mut().set_filter(previous);
+            app.sync();
+        }
     }
+}
+
+/// `Ctrl+Shift+F`: search across the entire indexed SQLite library and open matches.
+pub async fn run_library_search(app: Rc<App>) {
+    execute(app, Command::SearchLibrary).await;
 }
 
 /// `q`: confirm before discarding organizing work (skipped in `--print` pipelines).
@@ -119,6 +145,7 @@ async fn execute(app: Rc<App>, command: Command) {
     let result = match command {
         Command::Open => open(&app).await,
         Command::Add => add(&app).await,
+        Command::SearchLibrary => search_library(&app).await,
         Command::Shell => shell(&app).await,
         Command::Transfer(op) => transfer(&app, op).await,
         Command::Rename => rename(&app).await,
@@ -378,6 +405,52 @@ async fn sibling(app: &Rc<App>, forward: bool) -> Outcome {
     }
     let count = app.open(crate::cli::Input { paths, select: None, dir: Some(dir.clone()) });
     Ok(Some(format!("{count} images · {} ({index}/{total})", crate::cli::file_name(&dir))))
+}
+
+/// Search across the entire SQLite AI index and open matches as a new session.
+async fn search_library(app: &Rc<App>) -> Outcome {
+    let Some(db) = app.db_path().cloned() else {
+        return Err("no AI index database configured".into());
+    };
+    if !db.is_file() {
+        return Err(format!("no AI index database at {}", crate::cli::short_path(&db)));
+    }
+    let db_for_facets = db.clone();
+    let facets = gio::spawn_blocking(move || meta::library_facets(&db_for_facets))
+        .await
+        .unwrap_or_default();
+    let db_label = crate::cli::short_path(&db);
+    let Some(text) = app
+        .palette
+        .ask_filter("", move |_| FilterSnapshot {
+            title: format!("Search indexed library ({db_label})"),
+            facets: facets.clone(),
+        })
+        .await
+    else {
+        return Ok(None);
+    };
+    let query = Query::parse(&text);
+    if query.is_empty() {
+        return Ok(None);
+    }
+    app.say("searching index…", false);
+    let query_clone = query.clone();
+    let paths = gio::spawn_blocking(move || meta::search_library(&db, &query_clone))
+        .await
+        .map_err(|_| "library search crashed".to_string())??;
+    if paths.is_empty() {
+        return Err(format!("no indexed images match '{}'", query.raw));
+    }
+    if let Some(lost) = app.session.borrow().work_summary() {
+        let question = format!("Discard the current session ({lost})?");
+        if app.palette.ask_yes_no(&question, false).await != Some(true) {
+            return Ok(None);
+        }
+    }
+    let dir = crate::cli::common_parent(&paths);
+    let count = app.open(crate::cli::Input { paths, select: None, dir });
+    Ok(Some(format!("{count} images matching '{}'", query.raw)))
 }
 
 /// More images for the session at hand; nothing is lost, so no questions.

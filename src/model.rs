@@ -1,7 +1,11 @@
 //! Session state: images, workspaces, filtering and ordering.
 //! Pure data — no GTK, no filesystem access.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+use crate::meta::{Facet, ImageMeta, compute_facets};
+use crate::query::Query;
 
 /// Index into `Session::images`. Stable for the lifetime of the session.
 pub type ImageId = usize;
@@ -28,6 +32,8 @@ pub struct ImageEntry {
     pub mark: bool,
     /// The file is gone (trashed by a command); ids stay stable, the entry hides.
     pub removed: bool,
+    /// Optional read-only AI metadata (people, tags, caption, face count).
+    pub meta: Option<ImageMeta>,
 }
 
 /// Sort state of one view. View 0 is "all images", 1..=10 are the
@@ -63,6 +69,8 @@ pub struct Session {
     selected: Option<ImageId>,
     /// Other end of a range selection that extends to `selected`.
     anchor: Option<ImageId>,
+    /// Active boolean filter lens layered on top of the active view.
+    filter: Query,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 }
@@ -71,7 +79,7 @@ impl Session {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         let images: Vec<ImageEntry> = paths
             .into_iter()
-            .map(|path| ImageEntry { path, workspace: None, rotation: 0, mark: false, removed: false })
+            .map(|path| ImageEntry { path, workspace: None, rotation: 0, mark: false, removed: false, meta: None })
             .collect();
         Session {
             natural: (0..images.len()).collect(),
@@ -80,6 +88,7 @@ impl Session {
             active: 0,
             selected: None,
             anchor: None,
+            filter: Query::default(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -175,7 +184,7 @@ impl Session {
         self.images.iter().filter(|e| !e.removed && e.workspace.is_none()).count()
     }
 
-    fn in_view(&self, view: u8, id: ImageId) -> bool {
+    fn in_base_view(&self, view: u8, id: ImageId) -> bool {
         if self.images[id].removed {
             return false;
         }
@@ -185,6 +194,76 @@ impl Session {
             MARKED => self.images[id].mark,
             _ => self.images[id].workspace == Some(view),
         }
+    }
+
+    fn in_view(&self, view: u8, id: ImageId) -> bool {
+        if !self.in_base_view(view, id) {
+            return false;
+        }
+        let entry = &self.images[id];
+        self.filter.matches(&entry.path, entry.meta.as_ref())
+    }
+
+    pub fn filter(&self) -> &Query {
+        &self.filter
+    }
+
+    pub fn has_filter(&self) -> bool {
+        !self.filter.is_empty()
+    }
+
+    /// Apply a filter query on top of the active view, preserving selection when still visible.
+    pub fn set_filter(&mut self, query: Query) {
+        self.filter = query;
+        self.anchor = None;
+        let visible = self.visible();
+        if !self.selected.is_some_and(|id| visible.contains(&id)) {
+            self.selected = visible.first().copied();
+        }
+    }
+
+    pub fn clear_filter(&mut self) {
+        if !self.filter.is_empty() {
+            self.set_filter(Query::default());
+        }
+    }
+
+    /// Total images in the active view before applying any filter.
+    pub fn active_base_count(&self) -> usize {
+        (0..self.images.len()).filter(|&id| self.in_base_view(self.active, id)).count()
+    }
+
+    /// Replace AI metadata for all images in the session from a fresh DB lookup.
+    pub fn apply_metadata(&mut self, map: &HashMap<PathBuf, ImageMeta>) {
+        for entry in &mut self.images {
+            if !entry.removed {
+                entry.meta = map.get(&entry.path).cloned();
+            }
+        }
+        if self.has_filter() {
+            let visible = self.visible();
+            if !self.selected.is_some_and(|id| visible.contains(&id)) {
+                self.selected = visible.first().copied();
+            }
+        }
+    }
+
+    /// Count how many images in the active view match `query` and return the
+    /// co-occurring `@person` / `#tag` facets among those matches.
+    pub fn facets_for(&self, query: &Query, prioritize: Option<ImageId>) -> (usize, Vec<Facet>) {
+        let mut matched_metas = Vec::new();
+        for id in 0..self.images.len() {
+            if !self.in_base_view(self.active, id) {
+                continue;
+            }
+            let entry = &self.images[id];
+            if query.matches(&entry.path, entry.meta.as_ref()) {
+                matched_metas.push(entry.meta.as_ref());
+            }
+        }
+        let count = matched_metas.len();
+        let prio = prioritize.and_then(|id| self.images.get(id)).and_then(|e| e.meta.as_ref());
+        (count, compute_facets(matched_metas, prio))
     }
 
     /// Image ids shown in the active view, in display order.
@@ -455,7 +534,14 @@ impl Session {
         let first = self.images.len();
         for path in paths {
             self.natural.push(self.images.len());
-            self.images.push(ImageEntry { path, workspace: None, rotation: 0, mark: false, removed: false });
+            self.images.push(ImageEntry {
+                path,
+                workspace: None,
+                rotation: 0,
+                mark: false,
+                removed: false,
+                meta: None,
+            });
         }
         (first..self.images.len()).collect()
     }
@@ -501,6 +587,7 @@ impl Session {
         self.redo.clear();
         self.active = 0;
         self.anchor = None;
+        self.filter = Query::default();
         let ids = self.add(paths);
         self.selected = ids.first().copied();
         ids
@@ -908,5 +995,51 @@ mod tests {
         assert_eq!(s.visible(), vec![3, 2, 0]);
         s.assign(2, Some(4));
         assert_eq!(s.visible(), vec![3, 0]);
+    }
+
+    #[test]
+    fn filter_composes_with_views_and_facets() {
+        let mut s = session(3);
+        let mut map = HashMap::new();
+        map.insert(
+            PathBuf::from("/p/0.jpg"),
+            ImageMeta {
+                people: vec!["alice".into(), "bob".into()],
+                tags: vec!["beach".into()],
+                caption: "Sunny day".into(),
+                caption_lower: "sunny day".into(),
+                face_count: 2,
+            },
+        );
+        map.insert(
+            PathBuf::from("/p/1.jpg"),
+            ImageMeta {
+                people: vec!["alice".into()],
+                tags: vec!["snow".into()],
+                caption: "Winter".into(),
+                caption_lower: "winter".into(),
+                face_count: 1,
+            },
+        );
+        s.apply_metadata(&map);
+        s.assign(0, Some(1));
+        s.assign(1, Some(1));
+
+        // Filter narrows visible() without altering workspace totals
+        s.set_filter(Query::parse("@alice #beach"));
+        assert_eq!(s.visible(), vec![0]);
+        assert_eq!(s.workspace_count(1), 2);
+        assert_eq!(s.active_base_count(), 3);
+
+        // Co-occurring facets for @alice include @bob, #beach, #snow
+        let (count, facets) = s.facets_for(&Query::parse("@alice"), None);
+        assert_eq!(count, 2);
+        assert!(facets.iter().any(|f| f.sigil == '@' && f.name == "alice" && f.count == 2));
+        assert!(facets.iter().any(|f| f.sigil == '#' && f.name == "beach" && f.count == 1));
+        assert!(facets.iter().any(|f| f.sigil == '#' && f.name == "snow" && f.count == 1));
+
+        // Clearing filter brings everything back
+        s.clear_filter();
+        assert_eq!(s.visible(), vec![0, 1, 2]);
     }
 }

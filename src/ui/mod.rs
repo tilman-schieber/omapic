@@ -18,6 +18,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::cli::{self, Input, SortKey, file_name};
+use crate::meta;
 use crate::model::{ImageId, MARKED, Session, UNBINNED, WORKSPACES, bin_label};
 use crate::theme::{self, Theme};
 use crate::thumbs::{Thumbnail, Thumbnailer};
@@ -33,7 +34,9 @@ const HELP: &str = "\
 <b>←↓↑→</b>  <b>h j k l</b>      move around the grid
 <b>home end</b>  <b>g G</b>      first / last image
 <b>n</b>  <b>N</b>               next / previous binned image
-<b>/</b>                  jump to image by filename (live preview)
+<b>/</b>  <b>ctrl+f</b>          filter by @person, #tag, caption, filename (AND / OR / NOT)
+<b>t</b>                  filter starting from the selected photo's tags &amp; people
+<b>ctrl+shift+f</b>       search across the entire indexed SQLite library
 <b>enter</b>  <b>space</b>       enlarge preview
 <b>c</b>  <b>C</b>               2-up compare (pin A, browse B; C re-pins A)
 <b>z</b>                  actual pixels at the pointer; drag or shift+arrows / H J K L pan
@@ -87,8 +90,6 @@ pub struct App {
     /// Ids in the store, in display order.
     view: RefCell<Vec<ImageId>>,
     hovered: Cell<Option<ImageId>>,
-    /// Live preview override while browsing `/` jump matches.
-    jump_hovered: Cell<Option<ImageId>>,
     /// The keyboard took over: hovering doesn't preview until the pointer moves.
     hover_paused: Cell<bool>,
     /// Pointer position in window coordinates, as last seen over a cell.
@@ -118,13 +119,16 @@ pub struct App {
     multi_root: RefCell<Option<PathBuf>>,
     /// Started with `--print` / `--print0`: `q` exits immediately without asking.
     print_mode: bool,
+    /// Optional read-only SQLite AI index path.
+    db_path: Option<PathBuf>,
+    db_monitor: RefCell<Option<gio::FileMonitor>>,
     syncing: Cell<bool>,
     css: gtk::CssProvider,
     theme_monitor: RefCell<Option<gio::FileMonitor>>,
 }
 
 /// `print`: on quit, write the shown images' paths to stdout with this terminator.
-pub fn build(application: &gtk::Application, input: Input, print: Option<char>) {
+pub fn build(application: &gtk::Application, input: Input, print: Option<char>, db_path: Option<PathBuf>) {
     let display = gdk::Display::default().expect("no display");
     let scale = display
         .monitors()
@@ -259,7 +263,6 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         bound: RefCell::default(),
         view: RefCell::default(),
         hovered: Cell::new(None),
-        jump_hovered: Cell::new(None),
         hover_paused: Cell::new(false),
         pointer: Cell::new(None),
         show_names: Cell::new(false),
@@ -277,6 +280,8 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         recent_dirs: RefCell::new(recent_dirs),
         multi_root: RefCell::new(multi_root),
         print_mode: print.is_some(),
+        db_path,
+        db_monitor: RefCell::default(),
         syncing: Cell::new(false),
         css,
         theme_monitor: RefCell::default(),
@@ -284,10 +289,12 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
 
     app.load_theme();
     app.watch_theme();
+    app.watch_db();
     app.grid.set_factory(Some(&grid::factory(&app)));
     app.connect_signals();
     app.update_title();
     app.sync();
+    app.load_metadata();
 
     let weak = Rc::downgrade(&app);
     glib::spawn_future_local(async move {
@@ -456,6 +463,69 @@ impl App {
         self.theme_monitor.replace(Some(monitor));
     }
 
+    // ── AI metadata index ────────────────────────────────────────────────
+
+    pub(super) fn db_path(&self) -> Option<&PathBuf> {
+        self.db_path.as_ref()
+    }
+
+    /// Load AI captions, tags, and faces for the current session off-thread.
+    fn load_metadata(self: &Rc<Self>) {
+        let Some(db) = self.db_path.clone() else { return };
+        let paths: Vec<PathBuf> = self
+            .session
+            .borrow()
+            .images()
+            .iter()
+            .filter(|e| !e.removed)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let generation = self.thumbs.generation();
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(map) = gio::spawn_blocking(move || meta::load_for_paths(&db, &paths)).await else { return };
+            if app.thumbs.generation() != generation {
+                return;
+            }
+            app.session.borrow_mut().apply_metadata(&map);
+            app.sync();
+        });
+    }
+
+    /// Follow writes to the external SQLite DB (and its WAL) while running.
+    fn watch_db(self: &Rc<Self>) {
+        let Some(db) = self.db_path.as_ref() else { return };
+        let Some(dir) = db.parent() else { return };
+        let Some(db_name) = db.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        let file = gio::File::for_path(dir);
+        let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let pending = Rc::new(Cell::new(false));
+        let wal_name = format!("{db_name}-wal");
+        monitor.connect_changed(move |_, changed, _, _| {
+            let Some(name) = changed.basename().map(|n| n.to_string_lossy().into_owned()) else { return };
+            if name != db_name && name != wal_name {
+                return;
+            }
+            if pending.replace(true) {
+                return;
+            }
+            let (weak, pending) = (weak.clone(), pending.clone());
+            glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                pending.set(false);
+                if let Some(app) = weak.upgrade() {
+                    app.load_metadata();
+                }
+            });
+        });
+        self.db_monitor.replace(Some(monitor));
+    }
+
     // ── session → widgets ────────────────────────────────────────────────
 
     fn update_title(&self) {
@@ -542,6 +612,7 @@ impl App {
                     id: ref_id,
                     path: e.path.clone(),
                     label: self.display_name_of(&e.path),
+                    meta_line: e.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
                     turns: e.rotation,
                 })
             };
@@ -585,9 +656,9 @@ impl App {
     fn update_preview(self: &Rc<Self>) {
         let session = self.session.borrow();
         let target = self
-            .jump_hovered
+            .hovered
             .get()
-            .or_else(|| self.hovered.get().filter(|_| !self.enlarged.get()))
+            .filter(|_| !self.enlarged.get())
             .or(session.selected());
         match target {
             Some(id) => {
@@ -597,6 +668,7 @@ impl App {
                         id,
                         path: entry.path.clone(),
                         label: self.display_name_of(&entry.path),
+                        meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
                         turns: entry.rotation,
                     }
                 };
@@ -658,6 +730,33 @@ impl App {
         if session.active() == UNBINNED || (unbinned > 0 && unbinned < session.len()) {
             add_pill(format!("unbinned {unbinned}"), &["ws"], UNBINNED, session.active() == UNBINNED);
         }
+        if session.has_filter() {
+            let shown = self.view.borrow().len();
+            let pill = gtk::Label::builder()
+                .label(format!("filter: {} · {shown}", session.filter().raw))
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(34)
+                .css_classes(["ws", "filter-pill"])
+                .build();
+            pill.set_cursor_from_name(Some("pointer"));
+            pill.set_tooltip_text(Some("Click to edit filter · right-click or Esc to clear"));
+            let click = gtk::GestureClick::new();
+            click.set_button(0);
+            let weak = Rc::downgrade(self);
+            click.connect_released(move |gesture, _, _, _| {
+                let Some(app) = weak.upgrade() else { return };
+                if app.palette.is_open() {
+                    return;
+                }
+                if gesture.current_button() == gdk::BUTTON_SECONDARY {
+                    app.clear_filter();
+                } else {
+                    glib::spawn_future_local(commands::run_filter(app, false));
+                }
+            });
+            pill.add_controller(click);
+            self.strip.append(&pill);
+        }
         let position = self.selected_position().map_or(0, |p| p + 1);
         let sort = if session.manual_sort() {
             "manual".to_string()
@@ -699,7 +798,9 @@ impl App {
         if session.has_range() {
             hints.extend([("0-9", count.as_str()), ("same key", "unbin"), ("m", "mark"), ("c", "compare"), ("v esc", "end range")]);
         } else if self.view.borrow().is_empty() {
-            if in_workspace {
+            if session.has_filter() {
+                hints.extend([("/", "edit filter"), ("esc", "clear filter")]);
+            } else if in_workspace {
                 hints.push(("esc", "all images"));
             }
         } else if self.preview.is_comparing() {
@@ -728,10 +829,12 @@ impl App {
             } else if in_workspace {
                 hints.push(("s", "sort"));
             }
-            if in_workspace {
+            if session.has_filter() {
+                hints.extend([("/", "filter"), ("esc", "clear filter"), (":", "actions")]);
+            } else if in_workspace {
                 hints.extend([("esc", "all"), (":", "actions")]);
             } else {
-                hints.extend([("alt+0-9", "show bin"), ("ctrl+o", "folders"), ("/", "jump"), (":", "commands")]);
+                hints.extend([("alt+0-9", "show bin"), ("ctrl+o", "folders"), ("/", "filter"), (":", "commands")]);
             }
         }
         let markup: Vec<String> = hints
@@ -890,38 +993,10 @@ impl App {
         self.sync();
     }
 
-    pub(super) fn select_id(self: &Rc<Self>, id: ImageId) {
-        self.session.borrow_mut().clear_range();
-        self.session.borrow_mut().select(Some(id));
+    fn clear_filter(self: &Rc<Self>) {
+        self.session.borrow_mut().clear_filter();
         self.hovered.set(None);
         self.sync();
-    }
-
-    pub(super) fn jump_preview(self: &Rc<Self>, id: Option<ImageId>) {
-        if self.jump_hovered.replace(id) != id {
-            self.update_preview();
-        }
-    }
-
-    pub(super) fn jump_entries(&self) -> Vec<(ImageId, String, String)> {
-        let session = self.session.borrow();
-        let root = self.multi_root.borrow();
-        self.view
-            .borrow()
-            .iter()
-            .map(|&id| {
-                let entry = session.image(id);
-                let label = cli::display_name(&entry.path, root.as_deref());
-                let mut tags = Vec::new();
-                if let Some(ws) = entry.workspace {
-                    tags.push(format!("bin {}", bin_label(ws)));
-                }
-                if entry.mark {
-                    tags.push("●".into());
-                }
-                (id, label, tags.join(" · "))
-            })
-            .collect()
     }
 
     fn navigate(self: &Rc<Self>, columns: isize, rows: isize) {
@@ -1051,6 +1126,7 @@ impl App {
         self.items.borrow_mut().extend(ids.iter().map(|&id| ImageItem::new(id)));
         if !ids.is_empty() {
             self.refresh_names();
+            self.load_metadata();
             if self.sort_key.get() != SortKey::Input || self.sort_reversed.get() {
                 self.apply_sort_key(); // slot them in where the current order wants them
             }
@@ -1115,9 +1191,9 @@ impl App {
             self.toggle_enlarged();
         }
         self.hovered.set(None);
-        self.jump_hovered.set(None);
         self.refresh_names();
         self.sync();
+        self.load_metadata();
         if !ids.is_empty() && (self.sort_key.get() != SortKey::Input || self.sort_reversed.get()) {
             self.apply_sort_key();
         }
@@ -1370,7 +1446,13 @@ impl App {
         let shot = {
             let session = self.session.borrow();
             let entry = session.image(id);
-            Shot { id, path: entry.path.clone(), label: self.display_name_of(&entry.path), turns: entry.rotation }
+            Shot {
+                id,
+                path: entry.path.clone(),
+                label: self.display_name_of(&entry.path),
+                meta_line: entry.meta.as_ref().map_or_else(String::new, |m| m.summary_line()),
+                turns: entry.rotation,
+            }
         };
         self.preview.set_compare(Some(shot), self.item(id).texture());
     }
@@ -1499,6 +1581,12 @@ impl App {
             (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
             (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
             (Key::a, _) if ctrl && !alt => self.select_all(),
+            (Key::f, _) if ctrl && !alt => {
+                glib::spawn_future_local(commands::run_filter(self.clone(), false));
+            }
+            (Key::F, _) if ctrl && !alt => {
+                glib::spawn_future_local(commands::run_library_search(self.clone()));
+            }
             (Key::k, _) if ctrl => self.palette.open_commands(),
             (Key::O, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_add(self.clone()));
@@ -1510,7 +1598,10 @@ impl App {
             _ if ctrl || alt => return glib::Propagation::Proceed,
             (Key::colon, _) => self.palette.open_commands(),
             (Key::slash, _) => {
-                glib::spawn_future_local(commands::run_jump(self.clone()));
+                glib::spawn_future_local(commands::run_filter(self.clone(), false));
+            }
+            (Key::t, _) => {
+                glib::spawn_future_local(commands::run_filter(self.clone(), true));
             }
             (Key::bracketleft, _) => {
                 glib::spawn_future_local(commands::step_sibling(self.clone(), false));
@@ -1573,6 +1664,7 @@ impl App {
             (Key::Escape, _) if self.preview.is_actual_size() => self.toggle_actual_size(),
             (Key::Escape, _) if self.preview.is_comparing() => self.exit_compare(),
             (Key::Escape, _) if self.enlarged.get() => self.toggle_enlarged(),
+            (Key::Escape, _) if self.session.borrow().has_filter() => self.clear_filter(),
             (Key::Escape, _) if self.session.borrow().active() != 0 => self.show_workspace(0),
             _ => return glib::Propagation::Proceed,
         }
@@ -1587,12 +1679,22 @@ impl App {
         self.view.borrow().iter().map(|&id| (id, session.image(id).path.clone())).collect()
     }
 
-    fn view_name(&self) -> String {
+    fn base_view_name(&self) -> String {
         match self.session.borrow().active() {
             0 => "all images".into(),
             UNBINNED => "unbinned images".into(),
             MARKED => "marked images".into(),
             n => format!("workspace {}", bin_label(n)),
+        }
+    }
+
+    fn view_name(&self) -> String {
+        let base = self.base_view_name();
+        let session = self.session.borrow();
+        if session.has_filter() {
+            format!("{base} (filter: {})", session.filter().raw)
+        } else {
+            base
         }
     }
 

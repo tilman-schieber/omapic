@@ -1,5 +1,5 @@
 //! The one floating surface of the app: command list, text prompts,
-//! confirmations, directory navigator, image jump, and shortcut sheet
+//! confirmations, directory navigator, faceted live filter, and shortcut sheet
 //! all appear in the same centred box over the grid.
 
 use std::cell::{Cell, RefCell};
@@ -9,7 +9,8 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::{cli, fsops};
+use crate::meta::Facet;
+use crate::{cli, fsops, query};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -22,8 +23,8 @@ enum Mode {
     Dir { allow_recursive: bool },
     /// A prompt with a list of lines to pick from: history and suggestions.
     Pick,
-    /// Fuzzy jump to an image in the current view with live preview.
-    Jump,
+    /// Live boolean filter with co-occurring `@person` / `#tag` facet completion.
+    Filter,
     Help,
 }
 
@@ -47,6 +48,14 @@ pub struct DirChoice {
     pub recursive: bool,
 }
 
+/// Live feedback returned by the filter callback on every edit.
+pub struct FilterSnapshot {
+    pub title: String,
+    pub facets: Vec<Facet>,
+}
+
+const FILTER_SYNTAX: &str = "space = AND · , or | = OR · - = NOT · @person · #tag · d:caption · faces:1";
+
 pub struct Palette {
     pub root: gtk::Box,
     title: gtk::Label,
@@ -54,18 +63,18 @@ pub struct Palette {
     list_scroller: gtk::ScrolledWindow,
     list: gtk::ListBox,
     help: gtk::Label,
-    /// What a confirmation is about to do, e.g. the first lines of a plan.
+    /// What a confirmation is about to do, or syntax help for prompts.
     detail: gtk::Label,
     hint: gtk::Label,
     mode: Cell<Mode>,
     commands: Vec<&'static str>,
-    /// Indices into `commands` / `offers` / `jump_items` currently listed.
+    /// Indices into `commands` / `offers` currently listed.
     filtered: RefCell<Vec<usize>>,
     /// Lines offered in `Pick` mode: (text, note).
     offers: RefCell<Vec<(String, String)>>,
-    /// Items offered in `Jump` mode: (id, label, note).
-    jump_items: RefCell<Vec<(usize, String, String)>>,
-    on_jump_preview: RefCell<Option<Box<dyn Fn(usize)>>>,
+    /// Facet tokens currently listed in `Filter` mode (formatted as `@name` / `#tag`).
+    filter_tokens: RefCell<Vec<String>>,
+    on_filter_change: RefCell<Option<Box<dyn Fn(&str) -> FilterSnapshot>>>,
     /// Rows currently displayed in `Dir` mode.
     dir_rows: RefCell<Vec<DirRow>>,
     /// Recent directories offered as quick jumps in `Dir` mode.
@@ -73,12 +82,10 @@ pub struct Palette {
     /// Note labels for `dir_rows`, updated asynchronously with image/dir counts.
     dir_note_labels: RefCell<Vec<gtk::Label>>,
     dir_generation: Cell<u64>,
-    /// Text-prompt reply channel.
+    /// Text-prompt / filter reply channel.
     reply: RefCell<Option<async_channel::Sender<Option<String>>>>,
     /// Directory-navigator reply channel.
     dir_reply: RefCell<Option<async_channel::Sender<Option<DirChoice>>>>,
-    /// Jump-picker reply channel.
-    jump_reply: RefCell<Option<async_channel::Sender<Option<usize>>>>,
     on_command: RefCell<Option<Box<dyn Fn(usize)>>>,
     focus_return: RefCell<Option<gtk::Widget>>,
 }
@@ -90,7 +97,7 @@ impl Palette {
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
             .margin_top(40)
-            .width_request(640)
+            .width_request(660)
             .visible(false)
             .focusable(true)
             .css_classes(["palette"])
@@ -140,15 +147,14 @@ impl Palette {
             commands,
             filtered: RefCell::default(),
             offers: RefCell::default(),
-            jump_items: RefCell::default(),
-            on_jump_preview: RefCell::default(),
+            filter_tokens: RefCell::default(),
+            on_filter_change: RefCell::default(),
             dir_rows: RefCell::default(),
             dir_recent: RefCell::default(),
             dir_note_labels: RefCell::default(),
             dir_generation: Cell::new(0),
             reply: RefCell::default(),
             dir_reply: RefCell::default(),
-            jump_reply: RefCell::default(),
             on_command: RefCell::default(),
             focus_return: RefCell::default(),
         });
@@ -157,8 +163,9 @@ impl Palette {
         palette.entry.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
                 match p.mode.get() {
-                    Mode::Commands | Mode::Pick | Mode::Jump => p.refilter(),
+                    Mode::Commands | Mode::Pick => p.refilter(),
                     Mode::Dir { .. } => p.refresh_dirs(),
+                    Mode::Filter => p.refresh_filter(),
                     _ => {}
                 }
             }
@@ -172,22 +179,10 @@ impl Palette {
         let weak = Rc::downgrade(&palette);
         palette.list.connect_row_activated(move |_, _| {
             if let Some(p) = weak.upgrade() {
-                p.accept(false);
-            }
-        });
-        let weak = Rc::downgrade(&palette);
-        palette.list.connect_row_selected(move |_, row| {
-            if let Some(p) = weak.upgrade() {
-                if p.mode.get() == Mode::Jump {
-                    if let Some(row) = row {
-                        let idx = row.index() as usize;
-                        if let Some(&item_idx) = p.filtered.borrow().get(idx) {
-                            let id = p.jump_items.borrow()[item_idx].0;
-                            if let Some(cb) = &*p.on_jump_preview.borrow() {
-                                cb(id);
-                            }
-                        }
-                    }
+                if p.mode.get() == Mode::Filter {
+                    p.complete_facet(false);
+                } else {
+                    p.accept(false);
                 }
             }
         });
@@ -255,19 +250,19 @@ impl Palette {
         rx.recv().await.ok().flatten()
     }
 
-    /// Fuzzy jump to an image in the current view, firing `on_preview` as rows are highlighted.
-    pub async fn ask_jump(
+    /// Live boolean filter prompt with co-occurring `@person` / `#tag` facet completion.
+    pub async fn ask_filter(
         &self,
-        title: &str,
-        items: Vec<(usize, String, String)>,
-        on_preview: impl Fn(usize) + 'static,
-    ) -> Option<usize> {
+        initial: &str,
+        on_change: impl Fn(&str) -> FilterSnapshot + 'static,
+    ) -> Option<String> {
         let (tx, rx) = async_channel::bounded(1);
-        self.jump_reply.replace(Some(tx));
-        self.jump_items.replace(items);
-        self.on_jump_preview.replace(Some(Box::new(on_preview)));
-        self.show(Mode::Jump, title, "");
-        self.refilter();
+        self.reply.replace(Some(tx));
+        self.on_filter_change.replace(Some(Box::new(on_change)));
+        self.show(Mode::Filter, "", initial);
+        self.detail.set_label(FILTER_SYNTAX);
+        self.detail.set_visible(true);
+        self.refresh_filter();
         rx.recv().await.ok().flatten()
     }
 
@@ -307,7 +302,7 @@ impl Palette {
         self.title.set_label(title);
         self.title.set_visible(!title.is_empty());
         let has_entry = !matches!(mode, Mode::Help | Mode::Confirm { .. });
-        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Jump);
+        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
         self.entry.set_visible(has_entry);
         self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
@@ -324,14 +319,14 @@ impl Palette {
                 "↑↓ browse · →/tab enter dir · shift+tab up · enter accept · esc cancel"
             }
             Mode::Pick => "↑↓ pick a line to edit · enter run · esc cancel",
-            Mode::Jump => "↑↓ preview · enter jump · esc cancel",
+            Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
             Mode::Help => "any key to close",
             _ => "",
         });
         self.hint.set_visible(!self.hint.label().is_empty());
         self.entry.set_placeholder_text(match mode {
             Mode::Commands => Some("command"),
-            Mode::Jump => Some("filter by filename or bin…"),
+            Mode::Filter => Some("@person #tag keyword…"),
             _ => None,
         });
         self.entry.set_text(text);
@@ -347,8 +342,7 @@ impl Palette {
         self.dir_generation.set(self.dir_generation.get() + 1);
         self.reply.take();
         self.dir_reply.take();
-        self.jump_reply.take();
-        self.on_jump_preview.take();
+        self.on_filter_change.take();
         self.root.set_visible(false);
         if let Some(w) = &*self.focus_return.borrow() {
             w.grab_focus();
@@ -357,7 +351,6 @@ impl Palette {
 
     fn refilter(&self) {
         const OFFERED: usize = 12;
-        const JUMP_MAX: usize = 40;
         let query = self.entry.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
         let matches = |text: &str| {
@@ -377,19 +370,6 @@ impl Palette {
                 }
                 self.list.unselect_all(); // nothing is picked until asked for
                 shown
-            }
-            Mode::Jump => {
-                let items = self.jump_items.borrow();
-                let shown: Vec<usize> = (0..items.len())
-                    .filter(|&i| matches(&format!("{} {}", items[i].1, items[i].2)))
-                    .take(JUMP_MAX)
-                    .collect();
-                for &i in &shown {
-                    self.append_note_row(&items[i].1, &items[i].2);
-                }
-                self.filtered.replace(shown.clone());
-                self.list.select_row(self.list.row_at_index(0).as_ref());
-                return;
             }
             _ => {
                 let shown: Vec<usize> = (0..self.commands.len()).filter(|&i| matches(self.commands[i])).collect();
@@ -413,6 +393,80 @@ impl Palette {
         row.append(&right);
         self.list.append(&row);
         right
+    }
+
+    // ── faceted live filter ──────────────────────────────────────────────
+
+    fn refresh_filter(&self) {
+        const FACET_MAX: usize = 36;
+        let text = self.entry.text().to_string();
+        let snapshot = {
+            let cb = self.on_filter_change.borrow();
+            cb.as_ref().map(|f| f(&text))
+        };
+        let Some(snapshot) = snapshot else { return };
+        self.title.set_label(&snapshot.title);
+        self.title.set_visible(!snapshot.title.is_empty());
+
+        let (_, active) = query::active_token(&text);
+        let active_lower = active.to_lowercase();
+        let (want_sigil, needle) = if let Some(rest) = active_lower.strip_prefix('@') {
+            (Some('@'), rest.trim_start_matches('"'))
+        } else if let Some(rest) = active_lower.strip_prefix('#') {
+            (Some('#'), rest.trim_start_matches('"'))
+        } else if let Some(rest) = active_lower
+            .strip_prefix("p:")
+            .or_else(|| active_lower.strip_prefix("person:"))
+            .or_else(|| active_lower.strip_prefix("face:"))
+        {
+            (Some('@'), rest.trim_start_matches('"'))
+        } else if let Some(rest) = active_lower.strip_prefix("t:").or_else(|| active_lower.strip_prefix("tag:")) {
+            (Some('#'), rest.trim_start_matches('"'))
+        } else {
+            (None, active_lower.trim_start_matches('"'))
+        };
+
+        let mut matching: Vec<&Facet> = snapshot
+            .facets
+            .iter()
+            .filter(|f| want_sigil.is_none_or(|s| f.sigil == s))
+            .filter(|f| needle.is_empty() || f.name.contains(needle))
+            .collect();
+        if !needle.is_empty() {
+            matching.sort_by(|a, b| {
+                let pa = !a.name.starts_with(needle);
+                let pb = !b.name.starts_with(needle);
+                pa.cmp(&pb).then_with(|| b.count.cmp(&a.count)).then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        matching.truncate(FACET_MAX);
+
+        self.list.remove_all();
+        let mut tokens = Vec::with_capacity(matching.len());
+        for facet in matching {
+            let formatted = query::format_facet(facet.sigil, &facet.name);
+            let note = if facet.from_selected {
+                format!("this photo · {}", facet.count)
+            } else {
+                facet.count.to_string()
+            };
+            self.append_note_row(&formatted, &note);
+            tokens.push(formatted);
+        }
+        self.list_scroller.set_visible(!tokens.is_empty());
+        self.filter_tokens.replace(tokens);
+        self.list.unselect_all();
+        self.list_scroller.vadjustment().set_value(0.0);
+    }
+
+    fn complete_facet(&self, as_or: bool) {
+        let tokens = self.filter_tokens.borrow();
+        let idx = self.list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
+        let Some(token) = tokens.get(idx).cloned() else { return };
+        drop(tokens);
+        let updated = query::apply_completion(&self.entry.text(), &token, as_or);
+        self.entry.set_text(&updated);
+        self.entry.set_position(-1);
     }
 
     // ── interactive directory navigator ─────────────────────────────────
@@ -615,6 +669,7 @@ impl Palette {
     fn move_row(&self, delta: i32) {
         let count = match self.mode.get() {
             Mode::Dir { .. } => self.dir_rows.borrow().len() as i32,
+            Mode::Filter => self.filter_tokens.borrow().len() as i32,
             _ => self.filtered.borrow().len() as i32,
         };
         if count == 0 {
@@ -674,15 +729,22 @@ impl Palette {
                     let _ = tx.try_send(Some(DirChoice { path: text, recursive }));
                 }
             }
-            Mode::Jump => {
-                let picked = self.list.selected_row().map(|r| r.index() as usize);
-                let id = picked
-                    .and_then(|i| self.filtered.borrow().get(i).copied())
-                    .map(|i| self.jump_items.borrow()[i].0);
-                let reply = self.jump_reply.take();
+            Mode::Filter => {
+                // If a facet is explicitly highlighted, splice it in before applying.
+                let text = if let Some(row) = self.list.selected_row() {
+                    let idx = row.index() as usize;
+                    if let Some(token) = self.filter_tokens.borrow().get(idx).cloned() {
+                        query::apply_completion(&self.entry.text(), &token, false).trim().to_string()
+                    } else {
+                        self.entry.text().to_string()
+                    }
+                } else {
+                    self.entry.text().to_string()
+                };
+                let reply = self.reply.take();
                 self.close();
                 if let Some(tx) = reply {
-                    let _ = tx.try_send(id);
+                    let _ = tx.try_send(Some(text));
                 }
             }
             Mode::Pick if self.list.selected_row().is_some() => {
@@ -743,7 +805,7 @@ impl Palette {
             return glib::Propagation::Stop;
         }
 
-        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Jump);
+        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
         match key {
             gdk::Key::Escape => self.close(),
             gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. }) => {
@@ -761,8 +823,11 @@ impl Palette {
                 self.dir_go_up();
             }
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => match mode {
-                Mode::Commands | Mode::Pick | Mode::Jump => {
+                Mode::Commands | Mode::Pick => {
                     self.move_row(if key == gdk::Key::Tab { 1 } else { -1 })
+                }
+                Mode::Filter => {
+                    self.complete_facet(key == gdk::Key::ISO_Left_Tab || shift);
                 }
                 Mode::Dir { .. } => {
                     if key == gdk::Key::ISO_Left_Tab || shift {

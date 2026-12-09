@@ -31,6 +31,8 @@ pub struct Shot {
     pub path: PathBuf,
     /// Display name (bare filename, or relative subfolder path in multi-folder sessions).
     pub label: String,
+    /// Optional AI metadata summary line (caption · @people · #tags).
+    pub meta_line: String,
     /// Pending rotation, quarter turns clockwise.
     pub turns: u8,
 }
@@ -51,6 +53,7 @@ pub struct Preview {
     picture: gtk::Picture,
     caption: gtk::Label,
     info: gtk::Label,
+    meta_info: gtk::Label,
     // Secondary (left-hand A) compare pane
     ref_pane: gtk::Box,
     ref_sep: gtk::Separator,
@@ -58,6 +61,9 @@ pub struct Preview {
     ref_picture: gtk::Picture,
     ref_caption: gtk::Label,
     ref_info: gtk::Label,
+    ref_meta_info: gtk::Label,
+
+    info_visible: Cell<bool>,
 
     target: Cell<Option<ImageId>>,
     target_path: RefCell<PathBuf>,
@@ -116,20 +122,27 @@ impl Preview {
                 .visible(false)
                 .css_classes(["info"])
                 .build();
+            let meta_info = gtk::Label::builder()
+                .wrap(true)
+                .justify(gtk::Justification::Center)
+                .visible(false)
+                .css_classes(["meta-info"])
+                .build();
             pane.append(&scroller);
             pane.append(&caption);
             pane.append(&info);
-            (pane, scroller, picture, caption, info)
+            pane.append(&meta_info);
+            (pane, scroller, picture, caption, info, meta_info)
         };
 
-        let (ref_pane, ref_scroller, ref_picture, ref_caption, ref_info) = make_pane();
+        let (ref_pane, ref_scroller, ref_picture, ref_caption, ref_info, ref_meta_info) = make_pane();
         ref_pane.set_visible(false);
         let ref_sep = gtk::Separator::builder()
             .orientation(gtk::Orientation::Vertical)
             .visible(false)
             .css_classes(["compare-sep"])
             .build();
-        let (main_pane, scroller, picture, caption, info) = make_pane();
+        let (main_pane, scroller, picture, caption, info, meta_info) = make_pane();
 
         root.append(&ref_pane);
         root.append(&ref_sep);
@@ -141,12 +154,15 @@ impl Preview {
             picture,
             caption,
             info,
+            meta_info,
             ref_pane,
             ref_sep,
             ref_scroller,
             ref_picture,
             ref_caption,
             ref_info,
+            ref_meta_info,
+            info_visible: Cell::new(false),
             target: Cell::new(None),
             target_path: RefCell::default(),
             target_label: RefCell::default(),
@@ -250,11 +266,19 @@ impl Preview {
         }
     }
 
-    /// `i`: a second caption line with file and camera facts.
+    /// `i`: toggle file/camera facts and AI metadata under the preview.
     pub fn toggle_info(&self) {
-        let visible = !self.info.is_visible();
+        let visible = !self.info_visible.get();
+        self.info_visible.set(visible);
         self.info.set_visible(visible);
         self.ref_info.set_visible(visible);
+        self.meta_info.set_visible(visible && !self.meta_info.label().is_empty());
+        self.ref_meta_info.set_visible(visible && !self.ref_meta_info.label().is_empty());
+    }
+
+    fn set_meta_line(&self, label: &gtk::Label, text: &str) {
+        label.set_label(text);
+        label.set_visible(self.info_visible.get() && !text.is_empty());
     }
 
     pub fn is_comparing(&self) -> bool {
@@ -274,6 +298,7 @@ impl Preview {
             self.ref_picture.set_paintable(gdk::Paintable::NONE);
             self.ref_caption.set_label("");
             self.ref_info.set_label("");
+            self.set_meta_line(&self.ref_meta_info, "");
             self.ref_pane.set_visible(false);
             self.ref_sep.set_visible(false);
             self.root.set_homogeneous(false);
@@ -289,6 +314,7 @@ impl Preview {
         self.ref_pane.set_visible(true);
         self.ref_sep.set_visible(true);
         self.root.set_homogeneous(true);
+        self.set_meta_line(&self.ref_meta_info, &shot.meta_line);
         self.refresh_main_caption();
         if same {
             self.set_ref_caption(&shot.label, self.cached_dimensions_for(shot.id, shot.turns));
@@ -497,6 +523,7 @@ impl Preview {
         self.picture.set_paintable(gdk::Paintable::NONE);
         self.caption.set_label("");
         self.info.set_label("");
+        self.set_meta_line(&self.meta_info, "");
         self.layout();
     }
 
@@ -516,6 +543,7 @@ impl Preview {
 
     /// `neighbours` are decoded ahead once the shot itself is on screen.
     pub fn show(self: &Rc<Self>, shot: Shot, placeholder: Option<gdk::Texture>, neighbours: Vec<Shot>) {
+        self.set_meta_line(&self.meta_info, &shot.meta_line);
         if self.wants(shot.id, shot.turns) {
             self.target_label.replace(shot.label.clone());
             self.set_main_caption(&shot.label, self.cached_dimensions(shot.id));

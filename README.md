@@ -18,7 +18,7 @@ confirm it.
 
 ## Install
 
-    sudo pacman -S --needed rust gtk4 libjpeg-turbo imagemagick wl-clipboard
+    sudo pacman -S --needed rust gtk4 libjpeg-turbo sqlite imagemagick wl-clipboard
     git clone https://github.com/tilman-schieber/omapic
     cd omapic
     cargo install --path .        # → ~/.cargo/bin/omapic
@@ -46,6 +46,7 @@ JPEG XL, BMP and SVG).
     omapic DIR           # images of DIR
     omapic *.jpg …       # exactly the given files, in the given order
     omapic -r DIR        # DIR and all its subfolders
+    omapic --db PATH …   # read-only SQLite AI index (default: ~/.local/share/omapic/index.db)
     omapic --print …     # on quit, print the paths of the images then shown
 
 Started where there are no images (from a launcher, say), omapic opens the
@@ -145,7 +146,9 @@ nothing is gone for good.
 | arrows, `h` `j` `k` `l` | move around the grid |
 | `Home` `End`, `g` `G` | first / last image |
 | `n` / `N` | next / previous binned image |
-| `/` | fuzzy jump to image by filename or bin (live preview) |
+| `/` / `Ctrl+F` | live boolean filter by `@person`, `#tag`, caption, face count, filename (`Tab` AND, `Shift+Tab` OR) |
+| `t` | filter with the selected photo's `@people` and `#tags` floated to the top |
+| `Ctrl+Shift+F` | search across the entire indexed SQLite library (opens matches as a session) |
 | `[` / `]` | previous / next sibling folder with images |
 
 | Bin and mark | |
@@ -176,7 +179,7 @@ nothing is gone for good.
 | `c` / `C` | 2-up A/B compare (pins A, step B with `←`/`→`; `C` re-pins A; `z` zooms & pans both in sync) |
 | `z` | actual pixels at the pointer; drag or `Shift`+arrows / `H J K L` pan; the position is kept from image to image |
 | `r` / `R` | rotate right / left — in the session only, until saved from the palette |
-| `i` | file and camera info (size, dates, camera, exposure) under the preview |
+| `i` | file, camera and AI metadata (caption, `@people`, `#tags`) under the preview |
 | `f` | file names under thumbnails |
 | `+` / `-` | larger / smaller thumbnails |
 
@@ -255,6 +258,71 @@ unbinned.
 
 The history (`~/.local/state/omapic/shell-history`) is the only thing omapic
 ever stores, and it holds commands, not anything about your images.
+
+### Filtering & AI metadata index
+
+`/` (or `Ctrl+F`) opens a live boolean filter over the active view with
+co-occurring `@person` and `#tag` autocomplete (`Tab` appends an AND term,
+`Shift+Tab` appends an OR alternative). `t` opens the same filter with the
+selected image's tags and people floated to the top.
+
+| Syntax | Meaning | Example |
+|---|---|---|
+| space / `&` | AND | `@alice #beach` |
+| `\|` / `,` | OR (`,` binds tighter than space) | `@alice,@bob #sunset` · `@alice #snow \| @bob #beach` |
+| `( … )` | grouping | `(@alice \| @bob) -@charlie` |
+| `-` / `!` | NOT | `@alice -blurry` |
+| bare / `"phrase"` | people, tags, caption, or file path | `"golden hour" alps` |
+| `@name` · `#tag` · `d:text` | people · tags · AI description | `@alice #portrait d:smiling` |
+| `faces:N` | face count (`0`, `1`, `2+`, `1-3`, `<=2`) | `faces:1 #portrait` |
+| `tagged` / `untagged` | whether the image is in the index | `untagged` |
+
+omapic never writes to the metadata index — an external AI tagging server
+populates a SQLite database (WAL mode) at `~/.local/share/omapic/index.db`
+(or `$XDG_DATA_HOME/omapic/index.db`, `$OMAPIC_DB`, or `--db PATH`). omapic
+opens it read-only, ignores tags/faces with confidence `< 0.5` (`NULL`
+defaults to `1.0`), watches for live updates while running, and supports
+whole-library search via `Ctrl+Shift+F`.
+
+Expected SQLite schema:
+
+```sql
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE images (
+    id         INTEGER PRIMARY KEY,
+    path       TEXT NOT NULL UNIQUE,   -- absolute path
+    mtime      INTEGER,
+    size       INTEGER,
+    caption    TEXT,                   -- short AI description
+    indexed_at INTEGER
+);
+
+CREATE TABLE tags (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE image_tags (
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    tag_id     INTEGER NOT NULL REFERENCES tags(id)   ON DELETE CASCADE,
+    confidence REAL DEFAULT 1.0,
+    PRIMARY KEY (image_id, tag_id)
+);
+
+CREATE TABLE people (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE image_faces (
+    id         INTEGER PRIMARY KEY,
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    person_id  INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    x REAL, y REAL, w REAL, h REAL,
+    confidence REAL DEFAULT 1.0
+);
+```
 
 ### Rotation
 

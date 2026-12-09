@@ -1,0 +1,458 @@
+//! Read-only AI metadata loader backed by an external SQLite index.
+//!
+//! omapic never writes to this database — an external AI tagging service
+//! populates it (WAL mode recommended) with captions, tags, and faces.
+//! If the database file does not exist, omapic runs identically without it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, params_from_iter};
+
+use crate::cli::{self, natural_cmp};
+use crate::query::Query;
+
+/// Tags and faces with confidence strictly below this threshold are ignored.
+/// Rows with `NULL` confidence are treated as `1.0` (always shown).
+pub const MIN_CONFIDENCE: f64 = 0.5;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageMeta {
+    /// Recognised people (lowercase, deduplicated, sorted).
+    pub people: Vec<String>,
+    /// Tags / themes (lowercase, deduplicated, sorted).
+    pub tags: Vec<String>,
+    /// Short AI textual description (original casing for display).
+    pub caption: String,
+    /// Lowercased caption for fast query matching.
+    pub caption_lower: String,
+    /// Total detected faces (including unnamed faces) above `MIN_CONFIDENCE`.
+    pub face_count: usize,
+}
+
+impl ImageMeta {
+    /// Compact one-line summary shown under the preview when `i` is toggled on.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.caption.is_empty() {
+            parts.push(self.caption.clone());
+        }
+        let mut chips: Vec<String> = self.people.iter().map(|p| format!("@{p}")).collect();
+        if self.face_count > self.people.len() {
+            let extra = self.face_count - self.people.len();
+            if self.people.is_empty() {
+                chips.push(format!("{} {}", extra, if extra == 1 { "face" } else { "faces" }));
+            } else {
+                chips.push(format!("+{extra} {}", if extra == 1 { "face" } else { "faces" }));
+            }
+        }
+        chips.extend(self.tags.iter().map(|t| format!("#{t}")));
+        if !chips.is_empty() {
+            parts.push(chips.join("  "));
+        }
+        parts.join("  ·  ")
+    }
+}
+
+/// A `@person` or `#tag` suggestion with its live occurrence count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facet {
+    pub sigil: char,
+    pub name: String,
+    pub count: usize,
+    pub from_selected: bool,
+}
+
+/// Resolve the SQLite index path: CLI `--db`, then `OMAPIC_DB`, then
+/// `$XDG_DATA_HOME/omapic/index.db` (`~/.local/share/omapic/index.db`).
+pub fn resolve_db_path(cli_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = cli_override {
+        return Some(crate::fsops::expand(&p.display().to_string()));
+    }
+    if let Some(env) = std::env::var_os("OMAPIC_DB").filter(|v| !v.is_empty()) {
+        return Some(crate::fsops::expand(&env.to_string_lossy()));
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    Some(data.join("omapic/index.db"))
+}
+
+fn open_readonly(db_path: &Path) -> Option<Connection> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    Some(conn)
+}
+
+/// Load metadata for `paths` from `db_path` in batches. Blocking.
+pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, ImageMeta> {
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    let Some(conn) = open_readonly(db_path) else {
+        return out;
+    };
+
+    const CHUNK: usize = 400;
+    for chunk in paths.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT id, path, COALESCE(caption, '') FROM images WHERE path IN ({placeholders})");
+        let Ok(mut stmt) = conn.prepare(&sql) else { return out };
+        let path_strs: Vec<String> = chunk.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let Ok(rows) = stmt.query_map(params_from_iter(path_strs.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        }) else {
+            return out;
+        };
+
+        let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
+        for row in rows.flatten() {
+            let (id, path_str, caption) = row;
+            let path = PathBuf::from(path_str);
+            let caption_lower = caption.to_lowercase();
+            out.insert(
+                path.clone(),
+                ImageMeta { caption, caption_lower, ..ImageMeta::default() },
+            );
+            id_to_path.insert(id, path);
+        }
+        if id_to_path.is_empty() {
+            continue;
+        }
+        fill_tags_and_faces(&conn, &id_to_path, &mut out);
+    }
+
+    finalize_map(&mut out);
+    out
+}
+
+fn fill_tags_and_faces(conn: &Connection, id_to_path: &HashMap<i64, PathBuf>, out: &mut HashMap<PathBuf, ImageMeta>) {
+    let ids: Vec<i64> = id_to_path.keys().copied().collect();
+    let placeholders = vec!["?"; ids.len()].join(",");
+
+    let tag_sql = format!(
+        "SELECT it.image_id, t.name \
+         FROM image_tags it \
+         JOIN tags t ON t.id = it.tag_id \
+         WHERE it.image_id IN ({placeholders}) AND COALESCE(it.confidence, 1.0) >= {MIN_CONFIDENCE}"
+    );
+    if let Ok(mut stmt) = conn.prepare(&tag_sql) {
+        if let Ok(rows) = stmt.query_map(params_from_iter(ids.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (img_id, name) in rows.flatten() {
+                if let Some(path) = id_to_path.get(&img_id) {
+                    if let Some(meta) = out.get_mut(path) {
+                        let norm = name.trim().to_lowercase();
+                        if !norm.is_empty() {
+                            meta.tags.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let face_sql = format!(
+        "SELECT f.image_id, p.name \
+         FROM image_faces f \
+         LEFT JOIN people p ON p.id = f.person_id \
+         WHERE f.image_id IN ({placeholders}) AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE}"
+    );
+    if let Ok(mut stmt) = conn.prepare(&face_sql) {
+        if let Ok(rows) = stmt.query_map(params_from_iter(ids.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        }) {
+            for (img_id, person) in rows.flatten() {
+                if let Some(path) = id_to_path.get(&img_id) {
+                    if let Some(meta) = out.get_mut(path) {
+                        meta.face_count += 1;
+                        if let Some(name) = person {
+                            let norm = name.trim().to_lowercase();
+                            if !norm.is_empty() {
+                                meta.people.push(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn finalize_map(out: &mut HashMap<PathBuf, ImageMeta>) {
+    for meta in out.values_mut() {
+        meta.people.sort();
+        meta.people.dedup();
+        meta.tags.sort();
+        meta.tags.dedup();
+    }
+}
+
+/// Search the entire indexed SQLite library for images matching `query`. Blocking.
+pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, String> {
+    let conn = open_readonly(db_path)
+        .ok_or_else(|| format!("no AI index database at {}", cli::short_path(db_path)))?;
+
+    let mut all: HashMap<PathBuf, ImageMeta> = HashMap::new();
+    let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
+
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, path, COALESCE(caption, '') FROM images")
+            .map_err(|e| format!("cannot read index: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+            .map_err(|e| format!("cannot query index: {e}"))?;
+        for row in rows.flatten() {
+            let (id, path_str, caption) = row;
+            let path = PathBuf::from(path_str);
+            let caption_lower = caption.to_lowercase();
+            all.insert(path.clone(), ImageMeta { caption, caption_lower, ..ImageMeta::default() });
+            id_to_path.insert(id, path);
+        }
+    }
+
+    if !id_to_path.is_empty() {
+        let tag_sql = format!(
+            "SELECT it.image_id, t.name \
+             FROM image_tags it \
+             JOIN tags t ON t.id = it.tag_id \
+             WHERE COALESCE(it.confidence, 1.0) >= {MIN_CONFIDENCE}"
+        );
+        if let Ok(mut stmt) = conn.prepare(&tag_sql) {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))) {
+                for (img_id, name) in rows.flatten() {
+                    if let Some(path) = id_to_path.get(&img_id) {
+                        if let Some(meta) = all.get_mut(path) {
+                            let norm = name.trim().to_lowercase();
+                            if !norm.is_empty() {
+                                meta.tags.push(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let face_sql = format!(
+            "SELECT f.image_id, p.name \
+             FROM image_faces f \
+             LEFT JOIN people p ON p.id = f.person_id \
+             WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE}"
+        );
+        if let Ok(mut stmt) = conn.prepare(&face_sql) {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))) {
+                for (img_id, person) in rows.flatten() {
+                    if let Some(path) = id_to_path.get(&img_id) {
+                        if let Some(meta) = all.get_mut(path) {
+                            meta.face_count += 1;
+                            if let Some(name) = person {
+                                let norm = name.trim().to_lowercase();
+                                if !norm.is_empty() {
+                                    meta.people.push(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_map(&mut all);
+
+    let mut matched: Vec<PathBuf> = all
+        .iter()
+        .filter(|(path, meta)| query.matches(path, Some(meta)) && path.is_file())
+        .map(|(path, _)| path.clone())
+        .collect();
+    matched.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    if matched.len() > cli::TREE_LIMIT {
+        matched.truncate(cli::TREE_LIMIT);
+    }
+    Ok(matched)
+}
+
+/// Top people and tags across the entire SQLite index, for library-search autocomplete.
+pub fn library_facets(db_path: &Path) -> Vec<Facet> {
+    let Some(conn) = open_readonly(db_path) else {
+        return Vec::new();
+    };
+    let mut facets = Vec::new();
+    let people_sql = format!(
+        "SELECT p.name, COUNT(DISTINCT f.image_id) as c \
+         FROM image_faces f JOIN people p ON p.id = f.person_id \
+         WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} \
+         GROUP BY p.id ORDER BY c DESC, p.name ASC LIMIT 100"
+    );
+    if let Ok(mut stmt) = conn.prepare(&people_sql) {
+        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))) {
+            for (name, count) in rows.flatten() {
+                facets.push(Facet { sigil: '@', name: name.to_lowercase(), count, from_selected: false });
+            }
+        }
+    }
+    let tags_sql = format!(
+        "SELECT t.name, COUNT(DISTINCT it.image_id) as c \
+         FROM image_tags it JOIN tags t ON t.id = it.tag_id \
+         WHERE COALESCE(it.confidence, 1.0) >= {MIN_CONFIDENCE} \
+         GROUP BY t.id ORDER BY c DESC, t.name ASC LIMIT 200"
+    );
+    if let Ok(mut stmt) = conn.prepare(&tags_sql) {
+        if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))) {
+            for (name, count) in rows.flatten() {
+                facets.push(Facet { sigil: '#', name: name.to_lowercase(), count, from_selected: false });
+            }
+        }
+    }
+    facets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.sigil.cmp(&b.sigil)).then_with(|| a.name.cmp(&b.name)));
+    facets
+}
+
+/// Compute co-occurring `@person` and `#tag` facets over a set of images.
+/// If `prioritize` is given (e.g. from `=`, "more like selected image"), its
+/// people and tags float to the top.
+pub fn compute_facets<'a>(
+    metas: impl IntoIterator<Item = Option<&'a ImageMeta>>,
+    prioritize: Option<&ImageMeta>,
+) -> Vec<Facet> {
+    let mut people: HashMap<&'a str, usize> = HashMap::new();
+    let mut tags: HashMap<&'a str, usize> = HashMap::new();
+    for meta in metas.into_iter().flatten() {
+        for p in &meta.people {
+            *people.entry(p.as_str()).or_insert(0) += 1;
+        }
+        for t in &meta.tags {
+            *tags.entry(t.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(people.len() + tags.len());
+    for (name, count) in people {
+        let from_selected = prioritize.is_some_and(|m| m.people.iter().any(|p| p == name));
+        out.push(Facet { sigil: '@', name: name.to_string(), count, from_selected });
+    }
+    for (name, count) in tags {
+        let from_selected = prioritize.is_some_and(|m| m.tags.iter().any(|t| t == name));
+        out.push(Facet { sigil: '#', name: name.to_string(), count, from_selected });
+    }
+    out.sort_by(|a, b| {
+        b.from_selected
+            .cmp(&a.from_selected)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| (a.sigil != '@').cmp(&(b.sigil != '@')))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_sample_db(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let db = dir.join("index.db");
+        let img1 = dir.join("a.jpg");
+        let img2 = dir.join("b.jpg");
+        std::fs::write(&img1, b"x").unwrap();
+        std::fs::write(&img2, b"y").unwrap();
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE images (
+                 id INTEGER PRIMARY KEY,
+                 path TEXT NOT NULL UNIQUE,
+                 mtime INTEGER,
+                 size INTEGER,
+                 caption TEXT,
+                 indexed_at INTEGER
+             );
+             CREATE TABLE tags (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE image_tags (
+                 image_id INTEGER NOT NULL,
+                 tag_id INTEGER NOT NULL,
+                 confidence REAL DEFAULT 1.0,
+                 PRIMARY KEY (image_id, tag_id)
+             );
+             CREATE TABLE people (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE image_faces (
+                 id INTEGER PRIMARY KEY,
+                 image_id INTEGER NOT NULL,
+                 person_id INTEGER,
+                 x REAL, y REAL, w REAL, h REAL,
+                 confidence REAL DEFAULT 1.0
+             );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO images (id, path, caption) VALUES (1, ?1, 'Alice on a sunny beach'), (2, ?2, 'Mountain snow')",
+            [img1.to_string_lossy().as_ref(), img2.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO tags (id, name) VALUES (1, 'beach'), (2, 'noisy'), (3, 'snow');
+             INSERT INTO image_tags (image_id, tag_id, confidence) VALUES
+               (1, 1, 0.92),
+               (1, 2, 0.25),
+               (2, 3, NULL);
+             INSERT INTO people (id, name) VALUES (1, 'Alice'), (2, 'Bob');
+             INSERT INTO image_faces (image_id, person_id, confidence) VALUES
+               (1, 1, 0.95),
+               (1, NULL, 0.80),
+               (1, 2, 0.30);",
+        )
+        .unwrap();
+
+        (db, img1, img2)
+    }
+
+    #[test]
+    fn loads_metadata_respecting_confidence_and_searches_library() {
+        let dir = std::env::temp_dir().join(format!("omapic-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (db, img1, img2) = create_sample_db(&dir);
+        let loaded = load_for_paths(&db, &[img1.clone(), img2.clone()]);
+        assert_eq!(loaded.len(), 2);
+
+        let m1 = &loaded[&img1];
+        assert_eq!(m1.tags, vec!["beach"]); // 'noisy' (0.25) filtered out
+        assert_eq!(m1.people, vec!["alice"]); // 'Bob' (0.30) filtered out
+        assert_eq!(m1.face_count, 2); // Alice + 1 unnamed face above threshold
+        assert_eq!(m1.summary_line(), "Alice on a sunny beach  ·  @alice  +1 face  #beach");
+
+        let m2 = &loaded[&img2];
+        assert_eq!(m2.tags, vec!["snow"]); // NULL confidence defaults to 1.0
+        assert_eq!(m2.face_count, 0);
+
+        let found = search_library(&db, &Query::parse("@alice #beach")).unwrap();
+        assert_eq!(found, vec![img1.clone()]);
+        let found = search_library(&db, &Query::parse("@alice | #snow")).unwrap();
+        assert_eq!(found, vec![img1.clone(), img2.clone()]);
+
+        let facets = library_facets(&db);
+        assert!(facets.iter().any(|f| f.sigil == '@' && f.name == "alice" && f.count == 1));
+        assert!(facets.iter().any(|f| f.sigil == '#' && f.name == "beach" && f.count == 1));
+        assert!(!facets.iter().any(|f| f.name == "noisy"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
