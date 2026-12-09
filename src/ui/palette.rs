@@ -1,28 +1,57 @@
-//! The one floating surface of the app: command list, text prompts and the
-//! shortcut sheet all appear in the same centred box over the grid.
+//! The one floating surface of the app: command list, text prompts,
+//! confirmations, directory navigator, image jump, and shortcut sheet
+//! all appear in the same centred box over the grid.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 
-use crate::fsops;
+use crate::{cli, fsops};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Closed,
     Commands,
     Prompt { complete_dirs: bool },
+    /// Single-keypress yes/no confirmation without a text box.
+    Confirm { default: bool },
+    /// Interactive directory browser with live filtering and subfolder summaries.
+    Dir { allow_recursive: bool },
     /// A prompt with a list of lines to pick from: history and suggestions.
     Pick,
+    /// Fuzzy jump to an image in the current view with live preview.
+    Jump,
     Help,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DirRowKind {
+    Parent,
+    Subdir,
+    QuickJump,
+}
+
+struct DirRow {
+    label: String,
+    path: PathBuf,
+    kind: DirRowKind,
+    note: String,
+}
+
+/// Result of `Palette::ask_dir`.
+pub struct DirChoice {
+    pub path: String,
+    pub recursive: bool,
 }
 
 pub struct Palette {
     pub root: gtk::Box,
     title: gtk::Label,
     entry: gtk::Entry,
+    list_scroller: gtk::ScrolledWindow,
     list: gtk::ListBox,
     help: gtk::Label,
     /// What a confirmation is about to do, e.g. the first lines of a plan.
@@ -30,11 +59,26 @@ pub struct Palette {
     hint: gtk::Label,
     mode: Cell<Mode>,
     commands: Vec<&'static str>,
-    /// Indices into `commands` currently listed.
+    /// Indices into `commands` / `offers` / `jump_items` currently listed.
     filtered: RefCell<Vec<usize>>,
     /// Lines offered in `Pick` mode: (text, note).
     offers: RefCell<Vec<(String, String)>>,
+    /// Items offered in `Jump` mode: (id, label, note).
+    jump_items: RefCell<Vec<(usize, String, String)>>,
+    on_jump_preview: RefCell<Option<Box<dyn Fn(usize)>>>,
+    /// Rows currently displayed in `Dir` mode.
+    dir_rows: RefCell<Vec<DirRow>>,
+    /// Recent directories offered as quick jumps in `Dir` mode.
+    dir_recent: RefCell<Vec<PathBuf>>,
+    /// Note labels for `dir_rows`, updated asynchronously with image/dir counts.
+    dir_note_labels: RefCell<Vec<gtk::Label>>,
+    dir_generation: Cell<u64>,
+    /// Text-prompt reply channel.
     reply: RefCell<Option<async_channel::Sender<Option<String>>>>,
+    /// Directory-navigator reply channel.
+    dir_reply: RefCell<Option<async_channel::Sender<Option<DirChoice>>>>,
+    /// Jump-picker reply channel.
+    jump_reply: RefCell<Option<async_channel::Sender<Option<usize>>>>,
     on_command: RefCell<Option<Box<dyn Fn(usize)>>>,
     focus_return: RefCell<Option<gtk::Widget>>,
 }
@@ -46,7 +90,7 @@ impl Palette {
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
             .margin_top(40)
-            .width_request(620)
+            .width_request(640)
             .visible(false)
             .focusable(true)
             .css_classes(["palette"])
@@ -57,6 +101,12 @@ impl Palette {
             .selection_mode(gtk::SelectionMode::Browse)
             .css_classes(["palette-list"])
             .build();
+        let list_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(360)
+            .propagate_natural_height(true)
+            .child(&list)
+            .build();
         let help = gtk::Label::builder().xalign(0.0).use_markup(true).css_classes(["palette-help"]).build();
         help.set_markup(help_markup);
         let hint = gtk::Label::builder().xalign(0.0).css_classes(["palette-hint"]).build();
@@ -65,8 +115,14 @@ impl Palette {
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .css_classes(["palette-detail"])
             .build();
-        let parts: [&gtk::Widget; 6] =
-            [title.upcast_ref(), detail.upcast_ref(), entry.upcast_ref(), list.upcast_ref(), help.upcast_ref(), hint.upcast_ref()];
+        let parts: [&gtk::Widget; 6] = [
+            title.upcast_ref(),
+            detail.upcast_ref(),
+            entry.upcast_ref(),
+            list_scroller.upcast_ref(),
+            help.upcast_ref(),
+            hint.upcast_ref(),
+        ];
         for w in parts {
             root.append(w);
         }
@@ -75,6 +131,7 @@ impl Palette {
             root,
             title,
             entry,
+            list_scroller,
             list,
             help,
             detail,
@@ -83,7 +140,15 @@ impl Palette {
             commands,
             filtered: RefCell::default(),
             offers: RefCell::default(),
+            jump_items: RefCell::default(),
+            on_jump_preview: RefCell::default(),
+            dir_rows: RefCell::default(),
+            dir_recent: RefCell::default(),
+            dir_note_labels: RefCell::default(),
+            dir_generation: Cell::new(0),
             reply: RefCell::default(),
+            dir_reply: RefCell::default(),
+            jump_reply: RefCell::default(),
             on_command: RefCell::default(),
             focus_return: RefCell::default(),
         });
@@ -91,21 +156,39 @@ impl Palette {
         let weak = Rc::downgrade(&palette);
         palette.entry.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
-                if matches!(p.mode.get(), Mode::Commands | Mode::Pick) {
-                    p.refilter();
+                match p.mode.get() {
+                    Mode::Commands | Mode::Pick | Mode::Jump => p.refilter(),
+                    Mode::Dir { .. } => p.refresh_dirs(),
+                    _ => {}
                 }
             }
         });
         let weak = Rc::downgrade(&palette);
         palette.entry.connect_activate(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.accept();
+                p.accept(false);
             }
         });
         let weak = Rc::downgrade(&palette);
         palette.list.connect_row_activated(move |_, _| {
             if let Some(p) = weak.upgrade() {
-                p.accept();
+                p.accept(false);
+            }
+        });
+        let weak = Rc::downgrade(&palette);
+        palette.list.connect_row_selected(move |_, row| {
+            if let Some(p) = weak.upgrade() {
+                if p.mode.get() == Mode::Jump {
+                    if let Some(row) = row {
+                        let idx = row.index() as usize;
+                        if let Some(&item_idx) = p.filtered.borrow().get(idx) {
+                            let id = p.jump_items.borrow()[item_idx].0;
+                            if let Some(cb) = &*p.on_jump_preview.borrow() {
+                                cb(id);
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -156,6 +239,38 @@ impl Palette {
         rx.recv().await.ok().flatten()
     }
 
+    /// Interactive directory navigator: browse subfolders, filter live, see image counts.
+    pub async fn ask_dir(
+        self: &Rc<Self>,
+        title: &str,
+        initial: &str,
+        recent: Vec<PathBuf>,
+        allow_recursive: bool,
+    ) -> Option<DirChoice> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.dir_reply.replace(Some(tx));
+        self.dir_recent.replace(recent);
+        self.show(Mode::Dir { allow_recursive }, title, initial);
+        self.refresh_dirs();
+        rx.recv().await.ok().flatten()
+    }
+
+    /// Fuzzy jump to an image in the current view, firing `on_preview` as rows are highlighted.
+    pub async fn ask_jump(
+        &self,
+        title: &str,
+        items: Vec<(usize, String, String)>,
+        on_preview: impl Fn(usize) + 'static,
+    ) -> Option<usize> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.jump_reply.replace(Some(tx));
+        self.jump_items.replace(items);
+        self.on_jump_preview.replace(Some(Box::new(on_preview)));
+        self.show(Mode::Jump, title, "");
+        self.refilter();
+        rx.recv().await.ok().flatten()
+    }
+
     /// Ask for a line, offering `offers` (text, note) underneath: typing
     /// narrows them down, picking one puts it into the entry for editing.
     pub async fn ask_with_offers(&self, title: &str, detail: &str, offers: Vec<(String, String)>) -> Option<String> {
@@ -169,42 +284,59 @@ impl Palette {
         rx.recv().await.ok().flatten()
     }
 
-    /// Yes/no question; an empty answer means `default`.
+    /// Single-keypress yes/no question; `Enter` picks `default`.
     pub async fn ask_yes_no(&self, question: &str, default: bool) -> Option<bool> {
         self.confirm(question, "", default).await
     }
 
-    /// Yes/no with `detail` lines spelling out what would happen.
+    /// Single-keypress yes/no with `detail` lines spelling out what would happen.
     pub async fn confirm(&self, question: &str, detail: &str, default: bool) -> Option<bool> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.reply.replace(Some(tx));
         let choices = if default { "[Y/n]" } else { "[y/N]" };
-        let answer = self.ask_about(&format!("{question} {choices}"), detail, "", false).await?;
-        Some(match answer.trim().to_lowercase().as_str() {
-            "" => default,
-            "y" | "yes" | "j" | "ja" => true,
-            _ => false,
-        })
+        self.show(Mode::Confirm { default }, &format!("{question} {choices}"), "");
+        self.detail.set_label(detail);
+        self.detail.set_visible(!detail.is_empty());
+        self.root.grab_focus();
+        let answer = rx.recv().await.ok().flatten()?;
+        Some(answer == "y")
     }
 
     fn show(&self, mode: Mode, title: &str, text: &str) {
         self.mode.set(mode);
         self.title.set_label(title);
         self.title.set_visible(!title.is_empty());
-        self.entry.set_visible(mode != Mode::Help);
-        self.list.set_visible(matches!(mode, Mode::Commands | Mode::Pick));
+        let has_entry = !matches!(mode, Mode::Help | Mode::Confirm { .. });
+        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Jump);
+        self.entry.set_visible(has_entry);
+        self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
         self.detail.set_visible(false);
         self.hint.set_label(match mode {
             Mode::Prompt { complete_dirs: true } => "enter accept · tab complete · esc cancel",
             Mode::Prompt { .. } => "enter accept · esc cancel",
+            Mode::Confirm { default: true } => "y / enter yes · n / esc no",
+            Mode::Confirm { default: false } => "y yes · n / esc no",
+            Mode::Dir { allow_recursive: true } => {
+                "↑↓ browse · →/tab enter dir · shift+tab up · enter open · shift+enter recursive · esc cancel"
+            }
+            Mode::Dir { allow_recursive: false } => {
+                "↑↓ browse · →/tab enter dir · shift+tab up · enter accept · esc cancel"
+            }
             Mode::Pick => "↑↓ pick a line to edit · enter run · esc cancel",
+            Mode::Jump => "↑↓ preview · enter jump · esc cancel",
             Mode::Help => "any key to close",
             _ => "",
         });
         self.hint.set_visible(!self.hint.label().is_empty());
-        self.entry.set_placeholder_text((mode == Mode::Commands).then_some("command"));
+        self.entry.set_placeholder_text(match mode {
+            Mode::Commands => Some("command"),
+            Mode::Jump => Some("filter by filename or bin…"),
+            _ => None,
+        });
         self.entry.set_text(text);
         self.root.set_visible(true);
-        if mode != Mode::Help {
+        if has_entry {
             self.entry.grab_focus();
             self.entry.set_position(-1);
         }
@@ -212,7 +344,11 @@ impl Palette {
 
     pub fn close(&self) {
         self.mode.set(Mode::Closed);
+        self.dir_generation.set(self.dir_generation.get() + 1);
         self.reply.take();
+        self.dir_reply.take();
+        self.jump_reply.take();
+        self.on_jump_preview.take();
         self.root.set_visible(false);
         if let Some(w) = &*self.focus_return.borrow() {
             w.grab_focus();
@@ -221,6 +357,7 @@ impl Palette {
 
     fn refilter(&self) {
         const OFFERED: usize = 12;
+        const JUMP_MAX: usize = 40;
         let query = self.entry.text().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
         let matches = |text: &str| {
@@ -228,37 +365,258 @@ impl Palette {
             words.iter().all(|w| text.contains(w))
         };
         self.list.remove_all();
-        let filtered: Vec<usize> = if self.mode.get() == Mode::Pick {
-            let offers = self.offers.borrow();
-            let shown: Vec<usize> = (0..offers.len())
-                .filter(|&i| matches(&format!("{} {}", offers[i].0, offers[i].1)) && offers[i].0 != self.entry.text())
-                .take(OFFERED)
-                .collect();
-            for &i in &shown {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-                let text = gtk::Label::builder().label(&offers[i].0).xalign(0.0).hexpand(true).build();
-                text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                let note = gtk::Label::builder().label(&offers[i].1).css_classes(["palette-note"]).build();
-                row.append(&text);
-                row.append(&note);
-                self.list.append(&row);
+        let filtered: Vec<usize> = match self.mode.get() {
+            Mode::Pick => {
+                let offers = self.offers.borrow();
+                let shown: Vec<usize> = (0..offers.len())
+                    .filter(|&i| matches(&format!("{} {}", offers[i].0, offers[i].1)) && offers[i].0 != self.entry.text())
+                    .take(OFFERED)
+                    .collect();
+                for &i in &shown {
+                    self.append_note_row(&offers[i].0, &offers[i].1);
+                }
+                self.list.unselect_all(); // nothing is picked until asked for
+                shown
             }
-            self.list.unselect_all(); // nothing is picked until asked for
-            shown
-        } else {
-            let shown: Vec<usize> = (0..self.commands.len()).filter(|&i| matches(self.commands[i])).collect();
-            for &i in &shown {
-                let label = gtk::Label::builder().label(self.commands[i]).xalign(0.0).build();
-                self.list.append(&label);
+            Mode::Jump => {
+                let items = self.jump_items.borrow();
+                let shown: Vec<usize> = (0..items.len())
+                    .filter(|&i| matches(&format!("{} {}", items[i].1, items[i].2)))
+                    .take(JUMP_MAX)
+                    .collect();
+                for &i in &shown {
+                    self.append_note_row(&items[i].1, &items[i].2);
+                }
+                self.filtered.replace(shown.clone());
+                self.list.select_row(self.list.row_at_index(0).as_ref());
+                return;
             }
-            self.list.select_row(self.list.row_at_index(0).as_ref());
-            shown
+            _ => {
+                let shown: Vec<usize> = (0..self.commands.len()).filter(|&i| matches(self.commands[i])).collect();
+                for &i in &shown {
+                    let label = gtk::Label::builder().label(self.commands[i]).xalign(0.0).build();
+                    self.list.append(&label);
+                }
+                self.list.select_row(self.list.row_at_index(0).as_ref());
+                shown
+            }
         };
         self.filtered.replace(filtered);
     }
 
+    fn append_note_row(&self, text: &str, note: &str) -> gtk::Label {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        let left = gtk::Label::builder().label(text).xalign(0.0).hexpand(true).build();
+        left.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let right = gtk::Label::builder().label(note).css_classes(["palette-note"]).build();
+        row.append(&left);
+        row.append(&right);
+        self.list.append(&row);
+        right
+    }
+
+    // ── interactive directory navigator ─────────────────────────────────
+
+    /// Parse the entry into `(directory_to_list, filter_substring)`.
+    fn split_dir_input(text: &str) -> (PathBuf, String) {
+        let raw = text.trim();
+        let trimmed = raw.strip_suffix("**").unwrap_or(raw);
+        if trimmed == "~" {
+            return (fsops::expand("~"), String::new());
+        }
+        if let Some((head, tail)) = trimmed.rsplit_once('/') {
+            let dir_str = if head.is_empty() { "/" } else { head };
+            let base = fsops::expand(&format!("{dir_str}/"));
+            (base, tail.to_string())
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            (cwd, trimmed.to_string())
+        }
+    }
+
+    fn refresh_dirs(self: &Rc<Self>) {
+        let text = self.entry.text();
+        let (base_dir, filter) = Self::split_dir_input(&text);
+        let filter_lower = filter.to_lowercase();
+        let include_hidden = filter.starts_with('.');
+
+        let mut rows = Vec::new();
+        if filter.is_empty() {
+            if let Some(parent) = base_dir.parent() {
+                rows.push(DirRow {
+                    label: "../".into(),
+                    path: parent.to_path_buf(),
+                    kind: DirRowKind::Parent,
+                    note: "parent".into(),
+                });
+            }
+        }
+
+        let mut subdirs: Vec<PathBuf> = cli::list_subdirs(&base_dir, include_hidden)
+            .into_iter()
+            .filter(|p| {
+                if filter_lower.is_empty() {
+                    return true;
+                }
+                cli::file_name(p).to_lowercase().contains(&filter_lower)
+            })
+            .collect();
+        // Prefix matches first, then natural order within each bucket.
+        if !filter_lower.is_empty() {
+            subdirs.sort_by(|a, b| {
+                let na = cli::file_name(a);
+                let nb = cli::file_name(b);
+                let pa = !na.to_lowercase().starts_with(&filter_lower);
+                let pb = !nb.to_lowercase().starts_with(&filter_lower);
+                pa.cmp(&pb).then_with(|| cli::natural_cmp(&na, &nb))
+            });
+        }
+        for sub in subdirs {
+            rows.push(DirRow {
+                label: format!("{}/", cli::file_name(&sub)),
+                path: sub,
+                kind: DirRowKind::Subdir,
+                note: String::new(),
+            });
+        }
+
+        // Quick jumps: recent session folders + common XDG folders when not typing a filter.
+        if filter.is_empty() {
+            let mut seen = vec![base_dir.clone()];
+            let mut candidates: Vec<(PathBuf, &'static str)> = self
+                .dir_recent
+                .borrow()
+                .iter()
+                .map(|p| (p.clone(), "recent"))
+                .collect();
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                for name in ["Pictures", "Downloads", "Desktop"] {
+                    candidates.push((home.join(name), "shortcut"));
+                }
+                candidates.push((home, "home"));
+            }
+            let mut added = 0;
+            for (path, tag) in candidates {
+                if added >= 4 {
+                    break;
+                }
+                if path.is_dir() && !seen.contains(&path) {
+                    seen.push(path.clone());
+                    rows.push(DirRow {
+                        label: cli::short_path(&path),
+                        path,
+                        kind: DirRowKind::QuickJump,
+                        note: tag.into(),
+                    });
+                    added += 1;
+                }
+            }
+        }
+
+        self.list.remove_all();
+        let mut note_labels = Vec::with_capacity(rows.len());
+        let mut to_summarize: Vec<(usize, PathBuf, String)> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let label = self.append_note_row(&row.label, &row.note);
+            if row.kind != DirRowKind::Parent && to_summarize.len() < 40 {
+                to_summarize.push((i, row.path.clone(), row.note.clone()));
+            }
+            note_labels.push(label);
+        }
+        self.dir_rows.replace(rows);
+        self.dir_note_labels.replace(note_labels);
+        self.list.unselect_all();
+        self.list_scroller.vadjustment().set_value(0.0);
+
+        // Count direct images & subfolders off the main thread so the popup never stutters.
+        let generation = self.dir_generation.get() + 1;
+        self.dir_generation.set(generation);
+        if !to_summarize.is_empty() {
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let Ok(results) = gio::spawn_blocking(move || {
+                    to_summarize
+                        .into_iter()
+                        .map(|(i, path, prefix)| (i, prefix, cli::dir_summary(&path)))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                else {
+                    return;
+                };
+                let Some(this) = weak.upgrade() else { return };
+                if this.dir_generation.get() != generation {
+                    return;
+                }
+                let labels = this.dir_note_labels.borrow();
+                for (i, prefix, summary) in results {
+                    if let Some(label) = labels.get(i) {
+                        let note = summary.format_note();
+                        let text = if prefix.is_empty() { note } else { format!("{prefix} · {note}") };
+                        label.set_label(&text);
+                    }
+                }
+            });
+        }
+    }
+
+    fn set_dir_path(&self, dir: &Path) {
+        let formatted = format!("{}/", dir.display().to_string().trim_end_matches('/'));
+        self.entry.set_text(&formatted);
+        self.entry.set_position(-1);
+    }
+
+    fn dir_go_up(&self) {
+        let (base_dir, filter) = Self::split_dir_input(&self.entry.text());
+        let target = if !filter.is_empty() {
+            base_dir
+        } else {
+            base_dir.parent().map(PathBuf::from).unwrap_or(base_dir)
+        };
+        self.set_dir_path(&target);
+    }
+
+    fn dir_descend(&self) {
+        if let Some(row) = self.list.selected_row() {
+            let idx = row.index() as usize;
+            let path = self.dir_rows.borrow().get(idx).map(|r| r.path.clone());
+            if let Some(path) = path {
+                self.set_dir_path(&path);
+            }
+            return;
+        }
+        // No row selected: if exactly one subdir matches, descend straight into it;
+        // otherwise try prefix completion, and if unchanged highlight the first subdir.
+        let subdirs: Vec<(usize, PathBuf)> = self
+            .dir_rows
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == DirRowKind::Subdir)
+            .map(|(i, r)| (i, r.path.clone()))
+            .collect();
+        if subdirs.len() == 1 {
+            self.set_dir_path(&subdirs[0].1);
+            return;
+        }
+        let current = self.entry.text().to_string();
+        if let Some(done) = fsops::complete_dir(&current) {
+            if done != current {
+                self.entry.set_text(&done);
+                self.entry.set_position(-1);
+                return;
+            }
+        }
+        if let Some(&(first_idx, _)) = subdirs.first() {
+            self.list.select_row(self.list.row_at_index(first_idx as i32).as_ref());
+        }
+    }
+
     fn move_row(&self, delta: i32) {
-        let count = self.filtered.borrow().len() as i32;
+        let count = match self.mode.get() {
+            Mode::Dir { .. } => self.dir_rows.borrow().len() as i32,
+            _ => self.filtered.borrow().len() as i32,
+        };
         if count == 0 {
             return;
         }
@@ -267,10 +625,15 @@ impl Palette {
             None if delta > 0 => 0,
             None => count - 1,
         };
-        self.list.select_row(self.list.row_at_index(next).as_ref());
+        if let Some(row) = self.list.row_at_index(next) {
+            self.list.select_row(Some(&row));
+            row.grab_focus();
+            self.entry.grab_focus();
+            self.entry.set_position(-1);
+        }
     }
 
-    fn accept(&self) {
+    fn accept(&self, shift: bool) {
         match self.mode.get() {
             Mode::Commands => {
                 let index = self.list.selected_row().map(|r| r.index() as usize);
@@ -278,6 +641,48 @@ impl Palette {
                 self.close();
                 if let (Some(command), Some(f)) = (command, &*self.on_command.borrow()) {
                     f(command);
+                }
+            }
+            Mode::Confirm { default } => {
+                self.finish_confirm(default);
+            }
+            Mode::Dir { allow_recursive } => {
+                let recursive = shift && allow_recursive;
+                if let Some(row) = self.list.selected_row() {
+                    let idx = row.index() as usize;
+                    let chosen = self.dir_rows.borrow().get(idx).map(|r| (r.kind, r.path.clone()));
+                    if let Some((DirRowKind::Parent, parent)) = chosen {
+                        self.set_dir_path(&parent);
+                        return;
+                    }
+                    if let Some((_, path)) = chosen {
+                        let reply = self.dir_reply.take();
+                        self.close();
+                        if let Some(tx) = reply {
+                            let _ = tx.try_send(Some(DirChoice {
+                                path: path.display().to_string(),
+                                recursive,
+                            }));
+                        }
+                        return;
+                    }
+                }
+                let text = self.entry.text().to_string();
+                let reply = self.dir_reply.take();
+                self.close();
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(Some(DirChoice { path: text, recursive }));
+                }
+            }
+            Mode::Jump => {
+                let picked = self.list.selected_row().map(|r| r.index() as usize);
+                let id = picked
+                    .and_then(|i| self.filtered.borrow().get(i).copied())
+                    .map(|i| self.jump_items.borrow()[i].0);
+                let reply = self.jump_reply.take();
+                self.close();
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(id);
                 }
             }
             Mode::Pick if self.list.selected_row().is_some() => {
@@ -300,9 +705,20 @@ impl Palette {
         }
     }
 
+    fn finish_confirm(&self, yes: bool) {
+        let reply = self.reply.take();
+        self.close();
+        if let Some(tx) = reply {
+            let _ = tx.try_send(Some(if yes { "y".into() } else { "n".into() }));
+        }
+    }
+
     fn key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = state.contains(gdk::ModifierType::ALT_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         let mode = self.mode.get();
+
         if mode == Mode::Help {
             let modifier_only = matches!(
                 key,
@@ -315,15 +731,46 @@ impl Palette {
             }
             return glib::Propagation::Stop;
         }
-        let listing = matches!(mode, Mode::Commands | Mode::Pick);
+
+        if let Mode::Confirm { default } = mode {
+            match key {
+                gdk::Key::y | gdk::Key::Y | gdk::Key::j | gdk::Key::J => self.finish_confirm(true),
+                gdk::Key::n | gdk::Key::N => self.finish_confirm(false),
+                gdk::Key::Return | gdk::Key::KP_Enter => self.finish_confirm(default),
+                gdk::Key::Escape => self.close(),
+                _ => {}
+            }
+            return glib::Propagation::Stop;
+        }
+
+        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Jump);
         match key {
             gdk::Key::Escape => self.close(),
+            gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. }) => {
+                self.accept(true);
+            }
             gdk::Key::Down if listing => self.move_row(1),
-            gdk::Key::Up if listing => self.move_row(-1),
+            gdk::Key::Up if listing && !alt => self.move_row(-1),
             gdk::Key::n if ctrl && listing => self.move_row(1),
             gdk::Key::p if ctrl && listing => self.move_row(-1),
+            gdk::Key::Up | gdk::Key::Left if alt && matches!(mode, Mode::Dir { .. }) => self.dir_go_up(),
+            gdk::Key::Right if matches!(mode, Mode::Dir { .. }) && self.list.selected_row().is_some() => {
+                self.dir_descend();
+            }
+            gdk::Key::Left if matches!(mode, Mode::Dir { .. }) && self.list.selected_row().is_some() => {
+                self.dir_go_up();
+            }
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => match mode {
-                Mode::Commands | Mode::Pick => self.move_row(if key == gdk::Key::Tab { 1 } else { -1 }),
+                Mode::Commands | Mode::Pick | Mode::Jump => {
+                    self.move_row(if key == gdk::Key::Tab { 1 } else { -1 })
+                }
+                Mode::Dir { .. } => {
+                    if key == gdk::Key::ISO_Left_Tab || shift {
+                        self.dir_go_up();
+                    } else {
+                        self.dir_descend();
+                    }
+                }
                 Mode::Prompt { complete_dirs: true } => {
                     if let Some(done) = fsops::complete_dir(&self.entry.text()) {
                         self.entry.set_text(&done);
@@ -344,14 +791,24 @@ impl Palette {
 
     #[cfg(debug_assertions)]
     pub fn debug_answer(&self, text: &str) {
+        if let Mode::Confirm { default } = self.mode.get() {
+            let yes = match text.trim().to_lowercase().as_str() {
+                "" => default,
+                "y" | "yes" | "j" | "ja" => true,
+                _ => false,
+            };
+            self.finish_confirm(yes);
+            return;
+        }
         self.entry.set_text(text);
-        self.accept();
+        self.accept(false);
     }
 
     #[cfg(debug_assertions)]
     pub fn debug_key(&self, key: gdk::Key, state: gdk::ModifierType) {
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         if key == gdk::Key::Return {
-            self.accept();
+            self.accept(shift);
         } else {
             self.key(key, state);
         }

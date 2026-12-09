@@ -2,19 +2,42 @@
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "tif", "tiff"];
+const CORE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "tif", "tiff"];
+/// Additional image extensions enabled automatically when gdk-pixbuf has a loader for them.
+const EXTRA_EXTENSIONS: &[&str] = &[
+    "avif", "heic", "heif", "jxl", "bmp", "svg", "ico", "qoi", "ppm", "pgm", "pbm", "pnm", "tga",
+];
+
+fn supported_extensions() -> &'static [String] {
+    static EXTS: OnceLock<Vec<String>> = OnceLock::new();
+    EXTS.get_or_init(|| {
+        let mut exts: Vec<String> = CORE_EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
+        for format in gtk::gdk_pixbuf::Pixbuf::formats() {
+            for ext in format.extensions() {
+                let lower = ext.to_ascii_lowercase();
+                if EXTRA_EXTENSIONS.contains(&lower.as_str()) && !exts.contains(&lower) {
+                    exts.push(lower);
+                }
+            }
+        }
+        exts
+    })
+}
 
 pub struct Input {
     pub paths: Vec<PathBuf>,
     /// Index into `paths` to select initially.
     pub select: Option<usize>,
+    /// Folder this session belongs to, if opened from one.
+    pub dir: Option<PathBuf>,
 }
 
 pub fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        .is_some_and(|e| supported_extensions().iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// What the unsorted ("natural") order goes by.
@@ -139,11 +162,14 @@ pub fn resolve(args: &[String], recursive: bool) -> Input {
     let scan_dir = |dir: &Path| if recursive { scan_tree(dir).0 } else { scan_dir(dir) };
     let absolute = |p: &str| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
     match args {
-        [] => Input { paths: scan_dir(&absolute(".")), select: None },
+        [] => {
+            let dir = absolute(".");
+            Input { paths: scan_dir(&dir), select: None, dir: Some(dir) }
+        }
         [one] => {
             let path = absolute(one);
             if path.is_dir() {
-                return Input { paths: scan_dir(&path), select: None };
+                return Input { paths: scan_dir(&path), select: None, dir: Some(path) };
             }
             let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
             let mut paths = scan_dir(&dir);
@@ -151,7 +177,7 @@ pub fn resolve(args: &[String], recursive: bool) -> Input {
                 paths.push(path.clone()); // unknown extension, but asked for explicitly
             }
             let select = paths.iter().position(|p| *p == path);
-            Input { paths, select }
+            Input { paths, select, dir: Some(dir) }
         }
         many => {
             let mut paths = Vec::new();
@@ -165,7 +191,8 @@ pub fn resolve(args: &[String], recursive: bool) -> Input {
             }
             let mut seen = std::collections::HashSet::new();
             paths.retain(|p| seen.insert(p.clone()));
-            Input { paths, select: None }
+            let dir = common_parent(&paths);
+            Input { paths, select: None, dir }
         }
     }
 }
@@ -198,6 +225,139 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
 
 pub fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Immediate contents of a directory, for directory navigator annotations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DirSummary {
+    pub images: usize,
+    pub dirs: usize,
+}
+
+impl DirSummary {
+    pub fn format_note(self) -> String {
+        match (self.images, self.dirs) {
+            (0, 0) => "empty".into(),
+            (i, 0) => format!("{i} {}", if i == 1 { "img" } else { "imgs" }),
+            (0, d) => format!("{d} {}", if d == 1 { "dir" } else { "dirs" }),
+            (i, d) => format!(
+                "{i} {} · {d} {}",
+                if i == 1 { "img" } else { "imgs" },
+                if d == 1 { "dir" } else { "dirs" }
+            ),
+        }
+    }
+}
+
+/// Count direct images and non-hidden subdirectories of `dir`. Blocking.
+pub fn dir_summary(dir: &Path) -> DirSummary {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return DirSummary::default();
+    };
+    let mut summary = DirSummary::default();
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        let hidden = name.to_string_lossy().starts_with('.');
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                if !hidden {
+                    summary.dirs += 1;
+                }
+            }
+            Ok(kind) if !kind.is_dir() && is_image(&path) && path.is_file() => {
+                summary.images += 1;
+            }
+            Ok(_) if path.is_dir() && !hidden => summary.dirs += 1,
+            _ => {}
+        }
+    }
+    summary
+}
+
+/// Direct subdirectories of `dir`, natural-sorted by name.
+pub fn list_subdirs(dir: &Path, include_hidden: bool) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = read
+        .flatten()
+        .filter(|e| include_hidden || !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
+    dirs
+}
+
+/// Quick check whether `dir` has any image in a non-hidden subfolder. Stops on the first hit.
+pub fn has_images_recursive(dir: &Path) -> bool {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let Ok(read) = std::fs::read_dir(&folder) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && !hidden => pending.push(path),
+                Ok(kind) if !kind.is_dir() && is_image(&path) && path.is_file() => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Longest common ancestor directory of `paths`.
+pub fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = paths.iter().filter_map(|p| p.parent());
+    let first = iter.next()?.to_path_buf();
+    let mut common = first;
+    for parent in iter {
+        while !parent.starts_with(&common) {
+            if !common.pop() {
+                return Some(PathBuf::from("/"));
+            }
+        }
+    }
+    Some(common)
+}
+
+/// If `paths` come from more than one directory, return their common ancestor so
+/// callers can display relative subfolder names (`day2/img.jpg`). Otherwise `None`.
+pub fn multi_folder_root(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut parents = paths.iter().filter_map(|p| p.parent());
+    let first = parents.next()?;
+    if parents.all(|p| p == first) {
+        return None;
+    }
+    common_parent(paths)
+}
+
+/// Display `path` relative to `root` when multi-folder context is active, else its bare name.
+pub fn display_name(path: &Path, root: Option<&Path>) -> String {
+    if let Some(root) = root {
+        if let Ok(rel) = path.strip_prefix(root) {
+            let text = rel.display().to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    file_name(path)
+}
+
+/// Replace a leading `$HOME` with `~` for compact UI display.
+pub fn short_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if path == home {
+            return "~".into();
+        }
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
 }
 
 /// Case-insensitive comparison where digit runs compare by value: img2 < img10.
@@ -292,5 +452,32 @@ mod tests {
         assert!(is_image(Path::new("b.webp")));
         assert!(!is_image(Path::new("notes.txt")));
         assert!(!is_image(Path::new("jpg")));
+    }
+
+    #[test]
+    fn dir_helpers_and_multi_folder_root() {
+        let dir = std::env::temp_dir().join(format!("omapic-dirhelp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b/deep")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join("top.jpg"), b"").unwrap();
+        std::fs::write(dir.join("b/deep/x.png"), b"").unwrap();
+
+        assert_eq!(dir_summary(&dir), DirSummary { images: 1, dirs: 2 });
+        assert_eq!(dir_summary(&dir).format_note(), "1 img · 2 dirs");
+        assert_eq!(list_subdirs(&dir, false), vec![dir.join("a"), dir.join("b")]);
+        assert!(has_images_recursive(&dir.join("b")));
+        assert!(!has_images_recursive(&dir.join("a")));
+
+        let single = vec![dir.join("a/1.jpg"), dir.join("a/2.jpg")];
+        assert_eq!(multi_folder_root(&single), None);
+        let multi = vec![dir.join("a/1.jpg"), dir.join("b/deep/x.png")];
+        let root = multi_folder_root(&multi);
+        assert_eq!(root.as_deref(), Some(dir.as_path()));
+        assert_eq!(display_name(&multi[1], root.as_deref()), "b/deep/x.png");
+        assert_eq!(display_name(&multi[1], None), "x.png");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

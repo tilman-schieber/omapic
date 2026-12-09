@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::gio;
+use gtk::prelude::GtkWindowExt;
 
 use super::App;
 use crate::cli::file_name;
@@ -70,6 +71,50 @@ pub async fn run_shell(app: Rc<App>) {
     execute(app, Command::Shell).await;
 }
 
+/// `[` / `]`: jump to previous / next sibling directory containing images.
+pub async fn step_sibling(app: Rc<App>, forward: bool) {
+    let result = sibling(&app, forward).await;
+    match result {
+        Ok(Some(done)) => app.say(&done, false),
+        Ok(None) => {}
+        Err(problem) => app.say(&problem, true),
+    }
+}
+
+/// `/`: fuzzy jump to an image in the current view with live preview.
+pub async fn run_jump(app: Rc<App>) {
+    let items = app.jump_entries();
+    if items.is_empty() {
+        app.say("nothing to jump to", false);
+        return;
+    }
+    let title = format!("Jump to image in {} ({} shown)", app.view_name(), items.len());
+    let weak = Rc::downgrade(&app);
+    let chosen = app
+        .palette
+        .ask_jump(&title, items, move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.jump_preview(Some(id));
+            }
+        })
+        .await;
+    app.jump_preview(None);
+    if let Some(id) = chosen {
+        app.select_id(id);
+    }
+}
+
+/// `q`: confirm before discarding organizing work (skipped in `--print` pipelines).
+pub async fn confirm_quit(app: Rc<App>) {
+    if let Some(lost) = app.session.borrow().work_summary() {
+        let question = format!("Quit and discard the current session ({lost})?");
+        if app.palette.ask_yes_no(&question, false).await != Some(true) {
+            return;
+        }
+    }
+    app.window.close();
+}
+
 async fn execute(app: Rc<App>, command: Command) {
     let result = match command {
         Command::Open => open(&app).await,
@@ -132,9 +177,10 @@ async fn transfer(app: &Rc<App>, op: Op) -> Outcome {
         _ => ("Copy", "copied"),
     };
     let title = format!("{verb} {} ({} files) to folder", app.view_name(), files.len());
-    let Some(answer) = app.palette.ask(&title, &default_dir(&files), true).await else {
+    let Some(choice) = app.palette.ask_dir(&title, &default_dir(&files), app.recent_dirs(), false).await else {
         return Ok(None);
     };
+    let answer = choice.path;
     if answer.trim().is_empty() {
         return Ok(None);
     }
@@ -195,6 +241,8 @@ async fn finish(app: &Rc<App>, plan: fsops::Plan, files: &[(usize, PathBuf)], do
         for &i in &outcome.done {
             session.set_path(files[i].0, plan.steps[i].dst.clone());
         }
+        drop(session);
+        app.refresh_names();
     }
     app.sync();
     let count = outcome.done.len();
@@ -241,9 +289,12 @@ async fn save_rotations(app: &Rc<App>) -> Outcome {
 
 /// A new session in the same window: a folder, or an image to open its folder at.
 async fn open(app: &Rc<App>) -> Outcome {
-    let title = "Open folder (or image) — starts a new session · end with ** for subfolders";
-    let Some(answer) = app.palette.ask(title, &app.current_folder(), true).await else { return Ok(None) };
-    let (typed, recursive) = crate::cli::split_recursive(&answer);
+    let title = "Open folder (or image) — starts a new session";
+    let Some(choice) = app.palette.ask_dir(title, &app.current_folder(), app.recent_dirs(), true).await else {
+        return Ok(None);
+    };
+    let (typed, suffix_recursive) = crate::cli::split_recursive(&choice.path);
+    let mut recursive = choice.recursive || suffix_recursive;
     let path = fsops::expand(typed);
     if !path.exists() {
         return Err(format!("no such folder: {}", path.display()));
@@ -252,9 +303,28 @@ async fn open(app: &Rc<App>) -> Outcome {
         app.say("looking through subfolders…", false);
     }
     let arg = path.display().to_string();
-    let input = gio::spawn_blocking(move || crate::cli::resolve(&[arg], recursive))
+    let mut input = gio::spawn_blocking(move || crate::cli::resolve(&[arg], recursive))
         .await
         .map_err(|_| "folder scan crashed".to_string())?;
+    if input.paths.is_empty() && !recursive && path.is_dir() {
+        let check = path.clone();
+        let has_nested = gio::spawn_blocking(move || crate::cli::has_images_recursive(&check))
+            .await
+            .unwrap_or(false);
+        if has_nested {
+            let question = format!("No images directly in {}. Include subfolders?", crate::cli::short_path(&path));
+            if app.palette.ask_yes_no(&question, true).await == Some(true) {
+                recursive = true;
+                app.say("looking through subfolders…", false);
+                let arg = path.display().to_string();
+                input = gio::spawn_blocking(move || crate::cli::resolve(&[arg], true))
+                    .await
+                    .map_err(|_| "folder scan crashed".to_string())?;
+            } else {
+                return Ok(None);
+            }
+        }
+    }
     if input.paths.is_empty() {
         return Err(format!("no images in {}", path.display())); // and the session stays
     }
@@ -266,14 +336,58 @@ async fn open(app: &Rc<App>) -> Outcome {
         }
     }
     let count = app.open(input);
-    Ok(Some(format!("{count} images · {}", path.display())))
+    let suffix = if recursive { " (with subfolders)" } else { "" };
+    Ok(Some(format!("{count} images · {}{suffix}", crate::cli::short_path(&path))))
+}
+
+/// Step to the previous or next sibling directory that contains images.
+async fn sibling(app: &Rc<App>, forward: bool) -> Outcome {
+    let current = app.current_dir();
+    let Some(parent) = current.parent().map(PathBuf::from) else {
+        return Err("already at filesystem root".into());
+    };
+    let current_clone = current.clone();
+    let target = gio::spawn_blocking(move || {
+        let siblings = crate::cli::list_subdirs(&parent, false);
+        let len = siblings.len();
+        if len <= 1 {
+            return None;
+        }
+        let pos = siblings.iter().position(|d| d == &current_clone).unwrap_or(0);
+        for step in 1..len {
+            let idx = if forward { (pos + step) % len } else { (pos + len - step) % len };
+            let candidate = &siblings[idx];
+            let paths = crate::cli::scan_dir(candidate);
+            if !paths.is_empty() {
+                return Some((candidate.clone(), paths, idx + 1, len));
+            }
+        }
+        None
+    })
+    .await
+    .map_err(|_| "folder scan crashed".to_string())?;
+
+    let Some((dir, paths, index, total)) = target else {
+        return Err("no other sibling folders with images".into());
+    };
+    if let Some(lost) = app.session.borrow().work_summary() {
+        let question = format!("Discard the current session ({lost})?");
+        if app.palette.ask_yes_no(&question, false).await != Some(true) {
+            return Ok(None);
+        }
+    }
+    let count = app.open(crate::cli::Input { paths, select: None, dir: Some(dir.clone()) });
+    Ok(Some(format!("{count} images · {} ({index}/{total})", crate::cli::file_name(&dir))))
 }
 
 /// More images for the session at hand; nothing is lost, so no questions.
 async fn add(app: &Rc<App>) -> Outcome {
-    let title = format!("Add folder (or image) to {} · end with ** for subfolders", app.view_name());
-    let Some(answer) = app.palette.ask(&title, &app.current_folder(), true).await else { return Ok(None) };
-    let (typed, recursive) = crate::cli::split_recursive(&answer);
+    let title = format!("Add folder (or image) to {}", app.view_name());
+    let Some(choice) = app.palette.ask_dir(&title, &app.current_folder(), app.recent_dirs(), true).await else {
+        return Ok(None);
+    };
+    let (typed, suffix_recursive) = crate::cli::split_recursive(&choice.path);
+    let recursive = choice.recursive || suffix_recursive;
     let path = fsops::expand(typed);
     if !path.exists() {
         return Err(format!("no such folder: {}", path.display()));
@@ -290,7 +404,7 @@ async fn add(app: &Rc<App>) -> Outcome {
     match app.add_and_show(found) {
         0 => Err(format!("nothing new in {}", path.display())),
         n if capped => Ok(Some(format!("{n} images added to {place} (stopped at {})", crate::cli::TREE_LIMIT))),
-        n => Ok(Some(format!("{n} images added to {place} from {}", path.display()))),
+        n => Ok(Some(format!("{n} images added to {place} from {}", crate::cli::short_path(&path)))),
     }
 }
 

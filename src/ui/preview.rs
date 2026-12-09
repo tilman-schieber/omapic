@@ -2,7 +2,8 @@
 //! made off the main thread, and decodes the neighbours ahead of time so
 //! stepping through images is instant. `z` switches between fit-to-pane and
 //! actual pixels; the latter pans by dragging and keeps its position from
-//! image to image, for comparing near-duplicates.
+//! image to image, for comparing near-duplicates. `c` opens a 2-up A/B
+//! compare pane with synchronized 1:1 zoom and pan.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
@@ -14,7 +15,6 @@ use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::cli::file_name;
 use crate::model::ImageId;
 use crate::thumbs;
 
@@ -29,6 +29,8 @@ const SETTLE: Duration = Duration::from_millis(40);
 pub struct Shot {
     pub id: ImageId,
     pub path: PathBuf,
+    /// Display name (bare filename, or relative subfolder path in multi-folder sessions).
+    pub label: String,
     /// Pending rotation, quarter turns clockwise.
     pub turns: u8,
 }
@@ -44,25 +46,42 @@ struct Full {
 
 pub struct Preview {
     pub root: gtk::Box,
+    // Primary (or right-hand B) pane
     scroller: gtk::ScrolledWindow,
     picture: gtk::Picture,
     caption: gtk::Label,
     info: gtk::Label,
+    // Secondary (left-hand A) compare pane
+    ref_pane: gtk::Box,
+    ref_sep: gtk::Separator,
+    ref_scroller: gtk::ScrolledWindow,
+    ref_picture: gtk::Picture,
+    ref_caption: gtk::Label,
+    ref_info: gtk::Label,
+
     target: Cell<Option<ImageId>>,
     target_path: RefCell<PathBuf>,
+    target_label: RefCell<String>,
     target_turns: Cell<u8>,
     has_full: Cell<bool>,
+
+    ref_shot: RefCell<Option<Shot>>,
+    ref_has_full: Cell<bool>,
+
     /// One image pixel per screen pixel instead of fit-to-pane.
     actual_size: Cell<bool>,
-    /// Undownscaled decode of the target, when the cached one isn't.
+    /// Undownscaled decodes when the cached ones aren't.
     original: RefCell<Option<(ImageId, gdk::Texture)>>,
+    ref_original: RefCell<Option<(ImageId, gdk::Texture)>>,
     /// A GIF playing in place of its still frame.
     animation: RefCell<Option<gtk::MediaFile>>,
-    /// Last pointer position over the pane.
+    /// Last pointer position over the primary pane.
     pointer: Cell<Option<(f64, f64)>>,
     /// Scroll values to apply once the adjustments have grown: (value, needed upper).
     pending_scroll: [Cell<Option<(f64, f64)>>; 2],
+    ref_pending_scroll: [Cell<Option<(f64, f64)>>; 2],
     generation: Cell<u64>,
+    session_generation: Cell<u64>,
     cache: RefCell<VecDeque<Full>>,
     loading: RefCell<HashSet<ImageId>>,
 }
@@ -70,45 +89,80 @@ pub struct Preview {
 impl Preview {
     pub fn new() -> Rc<Self> {
         let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
+            .orientation(gtk::Orientation::Horizontal)
             .css_classes(["preview"])
             .build();
-        let picture = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::ScaleDown)
-            .can_shrink(true)
-            .vexpand(true)
-            .hexpand(true)
-            .build();
-        let caption = gtk::Label::builder()
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .css_classes(["caption"])
-            .build();
-        let scroller = gtk::ScrolledWindow::builder().child(&picture).vexpand(true).hexpand(true).build();
-        let info = gtk::Label::builder()
-            .wrap(true)
-            .justify(gtk::Justification::Center)
+
+        let make_pane = || {
+            let pane = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+            let picture = gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::ScaleDown)
+                .can_shrink(true)
+                .vexpand(true)
+                .hexpand(true)
+                .build();
+            let scroller = gtk::ScrolledWindow::builder().child(&picture).vexpand(true).hexpand(true).build();
+            let caption = gtk::Label::builder()
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .css_classes(["caption"])
+                .build();
+            let info = gtk::Label::builder()
+                .wrap(true)
+                .justify(gtk::Justification::Center)
+                .visible(false)
+                .css_classes(["info"])
+                .build();
+            pane.append(&scroller);
+            pane.append(&caption);
+            pane.append(&info);
+            (pane, scroller, picture, caption, info)
+        };
+
+        let (ref_pane, ref_scroller, ref_picture, ref_caption, ref_info) = make_pane();
+        ref_pane.set_visible(false);
+        let ref_sep = gtk::Separator::builder()
+            .orientation(gtk::Orientation::Vertical)
             .visible(false)
-            .css_classes(["info"])
+            .css_classes(["compare-sep"])
             .build();
-        root.append(&scroller);
-        root.append(&caption);
-        root.append(&info);
+        let (main_pane, scroller, picture, caption, info) = make_pane();
+
+        root.append(&ref_pane);
+        root.append(&ref_sep);
+        root.append(&main_pane);
+
         let preview = Rc::new(Preview {
             root,
             scroller,
             picture,
             caption,
             info,
+            ref_pane,
+            ref_sep,
+            ref_scroller,
+            ref_picture,
+            ref_caption,
+            ref_info,
             target: Cell::new(None),
             target_path: RefCell::default(),
+            target_label: RefCell::default(),
             target_turns: Cell::new(0),
             has_full: Cell::new(false),
+            ref_shot: RefCell::default(),
+            ref_has_full: Cell::new(false),
             actual_size: Cell::new(false),
             original: RefCell::default(),
+            ref_original: RefCell::default(),
             animation: RefCell::default(),
             pointer: Cell::new(None),
             pending_scroll: Default::default(),
+            ref_pending_scroll: Default::default(),
             generation: Cell::new(0),
+            session_generation: Cell::new(0),
             cache: RefCell::default(),
             loading: RefCell::default(),
         });
@@ -118,6 +172,10 @@ impl Preview {
 
     fn adjustments(&self) -> [gtk::Adjustment; 2] {
         [self.scroller.hadjustment(), self.scroller.vadjustment()]
+    }
+
+    fn ref_adjustments(&self) -> [gtk::Adjustment; 2] {
+        [self.ref_scroller.hadjustment(), self.ref_scroller.vadjustment()]
     }
 
     fn connect_panning(self: &Rc<Self>) {
@@ -136,24 +194,34 @@ impl Preview {
         });
         self.scroller.add_controller(motion);
 
-        let drag = gtk::GestureDrag::new();
-        let start = Rc::new(Cell::new((0.0, 0.0)));
-        let (this, from) = (Rc::downgrade(self), start.clone());
-        drag.connect_drag_begin(move |_, _, _| {
-            if let Some(this) = this.upgrade() {
-                let [h, v] = this.adjustments();
-                from.set((h.value(), v.value()));
-            }
-        });
-        let this = Rc::downgrade(self);
-        drag.connect_drag_update(move |_, dx, dy| {
-            if let Some(this) = this.upgrade().filter(|t| t.actual_size.get()) {
-                let [h, v] = this.adjustments();
-                h.set_value(start.get().0 - dx);
-                v.set_value(start.get().1 - dy);
-            }
-        });
-        self.scroller.add_controller(drag);
+        // Dragging either pane pans both when comparing.
+        for scroller in [&self.scroller, &self.ref_scroller] {
+            let drag = gtk::GestureDrag::new();
+            let start = Rc::new(Cell::new(((0.0, 0.0), (0.0, 0.0))));
+            let (this, from) = (Rc::downgrade(self), start.clone());
+            drag.connect_drag_begin(move |_, _, _| {
+                if let Some(this) = this.upgrade() {
+                    let [h, v] = this.adjustments();
+                    let [rh, rv] = this.ref_adjustments();
+                    from.set(((h.value(), v.value()), (rh.value(), rv.value())));
+                }
+            });
+            let this = Rc::downgrade(self);
+            drag.connect_drag_update(move |_, dx, dy| {
+                if let Some(this) = this.upgrade().filter(|t| t.actual_size.get()) {
+                    let ((hx, vy), (rhx, rvy)) = start.get();
+                    let [h, v] = this.adjustments();
+                    h.set_value(hx - dx);
+                    v.set_value(vy - dy);
+                    if this.is_comparing() {
+                        let [rh, rv] = this.ref_adjustments();
+                        rh.set_value(rhx - dx);
+                        rv.set_value(rvy - dy);
+                    }
+                }
+            });
+            scroller.add_controller(drag);
+        }
 
         // A freshly enlarged picture only becomes scrollable after layout.
         for (axis, adjustment) in self.adjustments().into_iter().enumerate() {
@@ -168,17 +236,86 @@ impl Preview {
                 }
             });
         }
+        for (axis, adjustment) in self.ref_adjustments().into_iter().enumerate() {
+            let this = Rc::downgrade(self);
+            adjustment.connect_changed(move |adjustment| {
+                let Some(this) = this.upgrade() else { return };
+                if let Some((value, upper)) = this.ref_pending_scroll[axis].get() {
+                    if adjustment.upper() >= upper - 1.0 {
+                        this.ref_pending_scroll[axis].set(None);
+                        adjustment.set_value(value);
+                    }
+                }
+            });
+        }
     }
 
     /// `i`: a second caption line with file and camera facts.
     pub fn toggle_info(&self) {
-        self.info.set_visible(!self.info.is_visible());
+        let visible = !self.info.is_visible();
+        self.info.set_visible(visible);
+        self.ref_info.set_visible(visible);
+    }
+
+    pub fn is_comparing(&self) -> bool {
+        self.ref_shot.borrow().is_some()
+    }
+
+    pub fn compare_id(&self) -> Option<ImageId> {
+        self.ref_shot.borrow().as_ref().map(|s| s.id)
+    }
+
+    /// Pin or clear the left-hand A reference image for 2-up comparison.
+    pub fn set_compare(self: &Rc<Self>, shot: Option<Shot>, placeholder: Option<gdk::Texture>) {
+        let Some(shot) = shot else {
+            self.ref_shot.replace(None);
+            self.ref_has_full.set(false);
+            self.ref_original.take();
+            self.ref_picture.set_paintable(gdk::Paintable::NONE);
+            self.ref_caption.set_label("");
+            self.ref_info.set_label("");
+            self.ref_pane.set_visible(false);
+            self.ref_sep.set_visible(false);
+            self.root.set_homogeneous(false);
+            self.refresh_main_caption();
+            return;
+        };
+        let same = self
+            .ref_shot
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.id == shot.id && s.turns == shot.turns);
+        self.ref_shot.replace(Some(shot.clone()));
+        self.ref_pane.set_visible(true);
+        self.ref_sep.set_visible(true);
+        self.root.set_homogeneous(true);
+        self.refresh_main_caption();
+        if same {
+            self.set_ref_caption(&shot.label, self.cached_dimensions_for(shot.id, shot.turns));
+            return;
+        }
+        self.ref_original.take();
+        if self.display_cached_ref(&shot) {
+            self.fetch_original_ref(&shot);
+            return;
+        }
+        self.ref_has_full.set(false);
+        self.ref_picture.set_paintable(placeholder.as_ref());
+        self.set_ref_caption(&shot.label, None);
+        self.ref_info.set_label("");
+        self.layout_ref();
+        self.fetch(shot, Vec::new());
     }
 
     /// Scroll by fractions of the pane, e.g. (0.25, 0.0) a quarter to the right.
     pub fn pan(&self, dx: f64, dy: f64) {
         for (adjustment, step) in self.adjustments().into_iter().zip([dx, dy]) {
             adjustment.set_value(adjustment.value() + step * adjustment.page_size());
+        }
+        if self.is_comparing() {
+            for (adjustment, step) in self.ref_adjustments().into_iter().zip([dx, dy]) {
+                adjustment.set_value(adjustment.value() + step * adjustment.page_size());
+            }
         }
     }
 
@@ -189,15 +326,18 @@ impl Preview {
     pub fn fit(&self) {
         self.actual_size.set(false);
         self.original.take();
+        self.ref_original.take();
         self.pending_scroll.iter().for_each(|p| p.set(None));
+        self.ref_pending_scroll.iter().for_each(|p| p.set(None));
         self.layout();
+        self.layout_ref();
     }
 
     /// Switch to actual pixels, keeping the spot under the pointer in place.
     pub fn actual_size(self: &Rc<Self>) {
         let Some(id) = self.target.get() else { return };
         let Some((width, height)) = self.dimensions(id) else { return };
-        let (pane_w, pane_h) = (self.scroller.width() as f64, self.scroller.height() as f64);
+        let (pane_w, pane_h) = (self.scroller.width().max(1) as f64, self.scroller.height().max(1) as f64);
         let scale = self.screen_scale();
         let (full_w, full_h) = (width as f64 / scale, height as f64 / scale);
         // Where the image sits while fitted, to find the spot under the pointer.
@@ -208,9 +348,24 @@ impl Preview {
         let spot_y = ((y - (pane_h - fit_h) / 2.0) / fit_h).clamp(0.0, 1.0);
         self.pending_scroll[0].set(Some((spot_x * full_w - x, full_w)));
         self.pending_scroll[1].set(Some((spot_y * full_h - y, full_h)));
+
+        if let Some(ref_shot) = self.ref_shot.borrow().clone() {
+            if let Some((rw, rh)) = self.ref_dimensions(&ref_shot) {
+                let (rfull_w, rfull_h) = (rw as f64 / scale, rh as f64 / scale);
+                let (rpane_w, rpane_h) =
+                    (self.ref_scroller.width().max(1) as f64, self.ref_scroller.height().max(1) as f64);
+                self.ref_pending_scroll[0].set(Some((spot_x * rfull_w - rpane_w / 2.0, rfull_w)));
+                self.ref_pending_scroll[1].set(Some((spot_y * rfull_h - rpane_h / 2.0, rfull_h)));
+            }
+        }
+
         self.actual_size.set(true);
         self.layout();
+        self.layout_ref();
         self.fetch_original(id);
+        if let Some(ref_shot) = self.ref_shot.borrow().clone() {
+            self.fetch_original_ref(&ref_shot);
+        }
     }
 
     fn screen_scale(&self) -> f64 {
@@ -224,28 +379,44 @@ impl Preview {
         })
     }
 
+    fn ref_dimensions(&self, shot: &Shot) -> Option<(i32, i32)> {
+        self.cached_dimensions_for(shot.id, shot.turns).or_else(|| {
+            let paintable = self.ref_picture.paintable()?;
+            Some((paintable.intrinsic_width(), paintable.intrinsic_height()))
+        })
+    }
+
     /// Size and fit of the picture for the current mode and image.
     fn layout(&self) {
         let dimensions = self.target.get().and_then(|id| self.dimensions(id));
+        self.apply_layout(&self.picture, dimensions, self.has_full.get());
+    }
+
+    fn layout_ref(&self) {
+        let dimensions = self.ref_shot.borrow().as_ref().and_then(|s| self.ref_dimensions(s));
+        self.apply_layout(&self.ref_picture, dimensions, self.ref_has_full.get());
+    }
+
+    fn apply_layout(&self, picture: &gtk::Picture, dimensions: Option<(i32, i32)>, has_full: bool) {
         match dimensions.filter(|_| self.actual_size.get()) {
             Some((width, height)) => {
                 let scale = self.screen_scale();
                 let (w, h) = ((width as f64 / scale).round() as i32, (height as f64 / scale).round() as i32);
-                self.picture.set_size_request(w, h);
-                self.picture.set_halign(gtk::Align::Center);
-                self.picture.set_valign(gtk::Align::Center);
-                self.picture.set_content_fit(gtk::ContentFit::Contain);
-                self.picture.set_cursor_from_name(Some("grab"));
+                picture.set_size_request(w, h);
+                picture.set_halign(gtk::Align::Center);
+                picture.set_valign(gtk::Align::Center);
+                picture.set_content_fit(gtk::ContentFit::Contain);
+                picture.set_cursor_from_name(Some("grab"));
             }
             None => {
-                self.picture.set_size_request(-1, -1);
-                self.picture.set_halign(gtk::Align::Fill);
-                self.picture.set_valign(gtk::Align::Fill);
+                picture.set_size_request(-1, -1);
+                picture.set_halign(gtk::Align::Fill);
+                picture.set_valign(gtk::Align::Fill);
                 // Scaled-up thumbnails look better than a flash of nothing;
                 // real images are never blown up.
-                let fit = if self.has_full.get() { gtk::ContentFit::ScaleDown } else { gtk::ContentFit::Contain };
-                self.picture.set_content_fit(fit);
-                self.picture.set_cursor(None::<&gdk::Cursor>);
+                let fit = if has_full { gtk::ContentFit::ScaleDown } else { gtk::ContentFit::Contain };
+                picture.set_content_fit(fit);
+                picture.set_cursor(None::<&gdk::Cursor>);
             }
         }
     }
@@ -256,13 +427,37 @@ impl Preview {
         if !downscaled || self.original.borrow().as_ref().is_some_and(|(have, _)| *have == id) {
             return;
         }
-        let (this, path, turns) = (self.clone(), self.target_path.borrow().clone(), self.target_turns.get());
+        let (this, path, turns, session_gen) =
+            (self.clone(), self.target_path.borrow().clone(), self.target_turns.get(), self.session_generation.get());
         glib::spawn_future_local(async move {
             let loaded = gio::spawn_blocking(move || thumbs::decode(&path, i32::MAX, turns)).await;
             if let Ok(Some(texture)) = loaded {
-                if this.wants(id, turns) && this.actual_size.get() {
+                if this.session_generation.get() == session_gen && this.wants(id, turns) && this.actual_size.get() {
                     this.picture.set_paintable(Some(&texture));
                     this.original.replace(Some((id, texture)));
+                }
+            }
+        });
+    }
+
+    fn fetch_original_ref(self: &Rc<Self>, shot: &Shot) {
+        let downscaled = self.cached_dimensions_for(shot.id, shot.turns).is_some_and(|(w, h)| w.max(h) > MAX_EDGE);
+        if !downscaled || self.ref_original.borrow().as_ref().is_some_and(|(have, _)| *have == shot.id) {
+            return;
+        }
+        let (this, id, path, turns, session_gen) =
+            (self.clone(), shot.id, shot.path.clone(), shot.turns, self.session_generation.get());
+        glib::spawn_future_local(async move {
+            let loaded = gio::spawn_blocking(move || thumbs::decode(&path, i32::MAX, turns)).await;
+            if let Ok(Some(texture)) = loaded {
+                let still_wants = this
+                    .ref_shot
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.id == id && s.turns == turns);
+                if this.session_generation.get() == session_gen && still_wants && this.actual_size.get() {
+                    this.ref_picture.set_paintable(Some(&texture));
+                    this.ref_original.replace(Some((id, texture)));
                 }
             }
         });
@@ -275,11 +470,29 @@ impl Preview {
             self.target.set(None);
             self.original.take();
         }
+        if self.ref_shot.borrow().as_ref().is_some_and(|s| s.id == id) {
+            self.ref_original.take();
+            self.ref_has_full.set(false);
+        }
+    }
+
+    /// Drop everything cached from a previous session so memory is reclaimed
+    /// and in-flight decodes from the old folder are ignored.
+    pub fn reset(self: &Rc<Self>) {
+        self.session_generation.set(self.session_generation.get() + 1);
+        self.cache.borrow_mut().clear();
+        self.loading.borrow_mut().clear();
+        self.original.take();
+        self.ref_original.take();
+        self.set_compare(None, None);
+        self.fit();
+        self.clear();
     }
 
     pub fn clear(&self) {
         self.stop_animation();
         self.target.set(None);
+        self.target_label.borrow_mut().clear();
         self.generation.set(self.generation.get() + 1);
         self.picture.set_paintable(gdk::Paintable::NONE);
         self.caption.set_label("");
@@ -292,6 +505,9 @@ impl Preview {
         if self.target.get() == Some(id) && !self.has_full.get() {
             self.picture.set_paintable(Some(texture));
         }
+        if self.ref_shot.borrow().as_ref().is_some_and(|s| s.id == id) && !self.ref_has_full.get() {
+            self.ref_picture.set_paintable(Some(texture));
+        }
     }
 
     fn wants(&self, id: ImageId, turns: u8) -> bool {
@@ -301,13 +517,15 @@ impl Preview {
     /// `neighbours` are decoded ahead once the shot itself is on screen.
     pub fn show(self: &Rc<Self>, shot: Shot, placeholder: Option<gdk::Texture>, neighbours: Vec<Shot>) {
         if self.wants(shot.id, shot.turns) {
-            self.caption_for(&shot.path, self.cached_dimensions(shot.id));
+            self.target_label.replace(shot.label.clone());
+            self.set_main_caption(&shot.label, self.cached_dimensions(shot.id));
             return;
         }
         self.stop_animation();
         self.target.set(Some(shot.id));
         self.target_turns.set(shot.turns);
         self.target_path.replace(shot.path.clone());
+        self.target_label.replace(shot.label.clone());
         self.original.take();
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
@@ -322,7 +540,7 @@ impl Preview {
         }
         self.has_full.set(false);
         self.picture.set_paintable(placeholder.as_ref());
-        self.caption_for(&shot.path, None);
+        self.set_main_caption(&shot.label, None);
         self.info.set_label("");
         self.layout();
 
@@ -350,11 +568,16 @@ impl Preview {
         let media = gtk::MediaFile::for_filename(&shot.path);
         media.set_loop(true);
         media.set_muted(true);
-        let (this, id) = (Rc::downgrade(self), shot.id);
+        let (this, id, session_gen) = (Rc::downgrade(self), shot.id, self.session_generation.get());
         media.connect_prepared_notify(move |media| {
             let Some(this) = this.upgrade() else { return };
             let current = this.animation.borrow().as_ref() == Some(media);
-            if current && media.is_prepared() && media.error().is_none() && this.wants(id, 0) {
+            if current
+                && this.session_generation.get() == session_gen
+                && media.is_prepared()
+                && media.error().is_none()
+                && this.wants(id, 0)
+            {
                 this.picture.set_paintable(Some(media));
             }
         });
@@ -372,11 +595,28 @@ impl Preview {
             let full = cache.remove(index).unwrap();
             self.has_full.set(true);
             self.picture.set_paintable(Some(&full.texture));
-            self.caption_for(&shot.path, Some(full.dimensions));
+            self.set_main_caption(&shot.label, Some(full.dimensions));
             self.info.set_label(&full.info);
             cache.push_back(full);
         }
         self.layout();
+        true
+    }
+
+    fn display_cached_ref(&self, shot: &Shot) -> bool {
+        {
+            let mut cache = self.cache.borrow_mut();
+            let Some(index) = cache.iter().position(|f| f.id == shot.id && f.turns == shot.turns) else {
+                return false;
+            };
+            let full = cache.remove(index).unwrap();
+            self.ref_has_full.set(true);
+            self.ref_picture.set_paintable(Some(&full.texture));
+            self.set_ref_caption(&shot.label, Some(full.dimensions));
+            self.ref_info.set_label(&full.info);
+            cache.push_back(full);
+        }
+        self.layout_ref();
         true
     }
 
@@ -391,6 +631,7 @@ impl Preview {
             return;
         }
         let this = self.clone();
+        let session_gen = self.session_generation.get();
         glib::spawn_future_local(async move {
             let job = shot.clone();
             let loaded = gio::spawn_blocking(move || {
@@ -398,6 +639,9 @@ impl Preview {
                 (thumbs::decode(&job.path, MAX_EDGE, job.turns), dimensions, facts(&job.path))
             })
             .await;
+            if this.session_generation.get() != session_gen {
+                return;
+            }
             this.loading.borrow_mut().remove(&shot.id);
             if let Ok((Some(texture), dimensions, (sideways, info))) = loaded {
                 let (w, h) = dimensions.unwrap_or((texture.width(), texture.height()));
@@ -416,6 +660,18 @@ impl Preview {
                     this.animate(&shot);
                     this.fetch_original(shot.id);
                 }
+                let ref_matches = this
+                    .ref_shot
+                    .borrow()
+                    .as_ref()
+                    .filter(|s| s.id == shot.id && s.turns == shot.turns)
+                    .cloned();
+                if let Some(ref_shot) = ref_matches {
+                    if !this.ref_has_full.get() {
+                        this.display_cached_ref(&ref_shot);
+                        this.fetch_original_ref(&ref_shot);
+                    }
+                }
             }
             for next in then {
                 this.fetch(next, Vec::new());
@@ -424,16 +680,34 @@ impl Preview {
     }
 
     fn cached_dimensions(&self, id: ImageId) -> Option<(i32, i32)> {
-        let turns = self.target_turns.get();
+        self.cached_dimensions_for(id, self.target_turns.get())
+    }
+
+    fn cached_dimensions_for(&self, id: ImageId, turns: u8) -> Option<(i32, i32)> {
         self.cache.borrow().iter().find(|f| f.id == id && f.turns == turns).map(|f| f.dimensions)
     }
 
-    fn caption_for(&self, path: &std::path::Path, dimensions: Option<(i32, i32)>) {
-        let mut text = file_name(path);
+    fn refresh_main_caption(&self) {
+        if let Some(id) = self.target.get() {
+            let label = self.target_label.borrow().clone();
+            self.set_main_caption(&label, self.cached_dimensions(id));
+        }
+    }
+
+    fn set_main_caption(&self, label: &str, dimensions: Option<(i32, i32)>) {
+        let mut text = if self.is_comparing() { format!("B  ·  {label}") } else { label.to_string() };
         if let Some((w, h)) = dimensions {
             text.push_str(&format!("  ·  {w}×{h}"));
         }
         self.caption.set_label(&text);
+    }
+
+    fn set_ref_caption(&self, label: &str, dimensions: Option<(i32, i32)>) {
+        let mut text = format!("A  ·  {label}");
+        if let Some((w, h)) = dimensions {
+            text.push_str(&format!("  ·  {w}×{h}"));
+        }
+        self.ref_caption.set_label(&text);
     }
 }
 

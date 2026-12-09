@@ -296,6 +296,10 @@ impl Session {
         self.anchor.is_some()
     }
 
+    pub fn anchor(&self) -> Option<ImageId> {
+        self.anchor
+    }
+
     /// Select from `anchor` to `cursor`, e.g. after a shift-click.
     pub fn select_range(&mut self, anchor: ImageId, cursor: ImageId) {
         self.select(Some(cursor));
@@ -487,12 +491,11 @@ impl Session {
         (!parts.is_empty()).then(|| parts.join(", "))
     }
 
-    /// Start over with other images: everything so far leaves, along with
+    /// Start over with other images: everything so far is reclaimed, along with
     /// all bins, marks, orders and the undo history.
     pub fn replace(&mut self, paths: Vec<PathBuf>) -> Vec<ImageId> {
-        for entry in &mut self.images {
-            entry.removed = true;
-        }
+        self.images.clear();
+        self.natural.clear();
         self.views.iter_mut().for_each(|view| *view = Workspace::default());
         self.undo.clear();
         self.redo.clear();
@@ -693,8 +696,9 @@ mod tests {
         s.set_active(2);
 
         let ids = s.replace(vec![PathBuf::from("/q/a.jpg"), PathBuf::from("/q/b.jpg")]);
-        assert_eq!(ids, vec![3, 4]);
-        assert_eq!((s.active(), s.visible(), s.selected()), (0, vec![3, 4], Some(3)));
+        assert_eq!(ids, vec![0, 1]);
+        assert_eq!(s.images().len(), 2);
+        assert_eq!((s.active(), s.visible(), s.selected()), (0, vec![0, 1], Some(0)));
         assert_eq!((s.len(), s.work_summary()), (2, None));
         assert!(!s.undo() && !s.manual_sort());
         assert!(s.view_order(2).is_empty());

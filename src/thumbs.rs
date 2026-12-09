@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use gtk::gdk;
@@ -88,6 +88,7 @@ struct Job {
     /// Grid position the thumbnail was requested for.
     position: usize,
     stage: Stage,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -103,6 +104,7 @@ pub struct Thumbnail {
     pub texture: Option<gdk::Texture>,
     /// `false` for a stand-in that a proper decode will replace.
     pub sharp: bool,
+    pub generation: u64,
 }
 
 pub struct Thumbnailer {
@@ -111,6 +113,8 @@ pub struct Thumbnailer {
     focus: Arc<AtomicUsize>,
     /// Longest edge thumbnails are decoded to, in device pixels.
     size: Arc<AtomicI32>,
+    /// Incremented whenever the session is replaced so in-flight results are dropped.
+    generation: Arc<AtomicU64>,
 }
 
 impl Thumbnailer {
@@ -118,39 +122,67 @@ impl Thumbnailer {
         let jobs: Arc<(Mutex<Jobs>, Condvar)> = Arc::default();
         let focus = Arc::new(AtomicUsize::new(0));
         let size = Arc::new(AtomicI32::new(size));
+        let generation = Arc::new(AtomicU64::new(0));
         let (tx, rx) = async_channel::unbounded();
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         for _ in 0..workers {
-            let (jobs, tx, focus, size) = (jobs.clone(), tx.clone(), focus.clone(), size.clone());
+            let (jobs, tx, focus, size, generation) =
+                (jobs.clone(), tx.clone(), focus.clone(), size.clone(), generation.clone());
             std::thread::spawn(move || {
                 loop {
                     let job = next_job(&jobs, &focus);
+                    if job.generation != generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let size = size.load(Ordering::Relaxed);
                     let result = match job.stage {
                         Stage::Quick => match quick::find(&job.path, size) {
                             Some(found) if found.sharp => {
-                                jobs.0.lock().unwrap().wanted.remove(&job.id);
+                                if job.generation == generation.load(Ordering::Acquire) {
+                                    jobs.0.lock().unwrap().wanted.remove(&job.id);
+                                }
                                 Some((Some(found.texture), true))
                             }
                             found => {
-                                requeue(&jobs, &job);
+                                if job.generation == generation.load(Ordering::Acquire) {
+                                    requeue(&jobs, &job);
+                                }
                                 found.map(|f| (Some(f.texture), false))
                             }
                         },
                         Stage::Full => {
-                            jobs.0.lock().unwrap().wanted.remove(&job.id);
+                            if job.generation == generation.load(Ordering::Acquire) {
+                                jobs.0.lock().unwrap().wanted.remove(&job.id);
+                            }
                             Some((decode(&job.path, size, 0), true))
                         }
                     };
+                    if job.generation != generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Some((texture, sharp)) = result {
-                        if tx.send_blocking(Thumbnail { id: job.id, texture, sharp }).is_err() {
+                        if tx.send_blocking(Thumbnail { id: job.id, texture, sharp, generation: job.generation }).is_err() {
                             return;
                         }
                     }
                 }
             });
         }
-        (Thumbnailer { jobs, focus, size }, rx)
+        (Thumbnailer { jobs, focus, size, generation }, rx)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Drop every queued request and advance the generation so in-flight
+    /// decodes from the previous session are ignored.
+    pub fn reset(&self) -> u64 {
+        let mut jobs = self.jobs.0.lock().unwrap();
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        jobs.queue.clear();
+        jobs.wanted.clear();
+        next
     }
 
     pub fn set_size(&self, size: i32) {
@@ -166,8 +198,9 @@ impl Thumbnailer {
         let (lock, ready) = &*self.jobs;
         let mut jobs = lock.lock().unwrap();
         let stage = if have_standin { Stage::Full } else { Stage::Quick };
+        let generation = self.generation.load(Ordering::Acquire);
         if jobs.wanted.insert(id) {
-            jobs.queue.push(Job { id, path, position, stage });
+            jobs.queue.push(Job { id, path, position, stage, generation });
             ready.notify_one();
         } else if let Some(job) = jobs.queue.iter_mut().find(|j| j.id == id) {
             job.position = position;
@@ -202,7 +235,13 @@ fn requeue(jobs: &(Mutex<Jobs>, Condvar), job: &Job) {
     let (lock, ready) = jobs;
     let mut jobs = lock.lock().unwrap();
     if jobs.wanted.contains(&job.id) {
-        jobs.queue.push(Job { id: job.id, path: job.path.clone(), position: job.position, stage: Stage::Full });
+        jobs.queue.push(Job {
+            id: job.id,
+            path: job.path.clone(),
+            position: job.position,
+            stage: Stage::Full,
+            generation: job.generation,
+        });
         ready.notify_one();
     }
 }

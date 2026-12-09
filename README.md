@@ -35,7 +35,9 @@ Without the package, the desktop entry can be installed by hand:
 
 ImageMagick (`magick`) is only needed for contact sheets and the suggested
 shell commands, `wl-clipboard` only to keep yanked paths after quitting.
-JPEG, PNG, WebP, GIF (animated in the preview) and TIFF are supported.
+JPEG, PNG, WebP, GIF (animated in the preview) and TIFF are always supported,
+plus any additional formats installed for `gdk-pixbuf` (such as AVIF, HEIC,
+JPEG XL, BMP and SVG).
 
 ## Usage
 
@@ -46,10 +48,13 @@ JPEG, PNG, WebP, GIF (animated in the preview) and TIFF are supported.
     omapic -r DIR        # DIR and all its subfolders
     omapic --print …     # on quit, print the paths of the images then shown
 
-Started where there are no images (from a launcher, say), omapic asks for a
-folder right away. `Ctrl+O` opens another folder at any time; `Ctrl+Shift+O`
-adds one to what you are looking at, as does dropping files or folders on
-the window. In these prompts a path ending in `**` includes subfolders.
+Started where there are no images (from a launcher, say), omapic opens the
+directory navigator right away. `Ctrl+O` opens another folder at any time,
+`[` / `]` step to the previous or next sibling folder, and `Ctrl+Shift+O` adds
+a folder to what you are looking at (as does dropping files or folders on the
+window). The directory navigator lists subfolders with live image counts,
+quick jumps to recent folders and `~/Pictures`, `→`/`Tab` to enter a folder,
+`Shift+Tab` to go up, and `Shift+Enter` (or trailing `**`) for subfolders.
 
 Hover or move the selection to preview. The right end of the status line
 always hints at the keys that matter right now; `?` shows all of them.
@@ -74,13 +79,15 @@ duplicates are easy to compare. `u` takes back a slip. `Alt+U` shows what is
 still undecided.
 
 **…work on another folder, or on several at once?**
-`Ctrl+O` starts a new session in the same window (it asks first if bins,
-marks or an arrangement would be lost). `Ctrl+Shift+O` — or dropping files
-and folders from a file manager onto the window — adds images to the view on
-screen: shown bin 3, they land in bin 3; shown the marked images, they get
-marked. So one bin can collect from many places. End a path with `**`
-(`~/Pictures/2026/**`) to include subfolders; hidden and symlinked folders
-are skipped, and it stops at 20 000 images.
+`Ctrl+O` opens the interactive directory navigator (showing subfolder image
+counts, recent folders and shortcuts; it asks first if bins, marks or an
+arrangement would be lost). `[` / `]` jump straight to the previous or next
+sibling folder with images. `Ctrl+Shift+O` — or dropping files and folders
+from a file manager onto the window — adds images to the view on screen: shown
+bin 3, they land in bin 3; shown the marked images, they get marked. So one
+bin can collect from many places. Press `Shift+Enter` or end a path with `**`
+(`~/Pictures/2026/**`) to include subfolders; hidden and symlinked folders are
+skipped, and it stops at 20 000 images.
 
 **…collect the keepers in a new folder?**
 `Alt+1` to show the bin, `:` → *Move workspace to folder…* (or *Copy…*), type
@@ -138,18 +145,20 @@ nothing is gone for good.
 | arrows, `h` `j` `k` `l` | move around the grid |
 | `Home` `End`, `g` `G` | first / last image |
 | `n` / `N` | next / previous binned image |
+| `/` | fuzzy jump to image by filename or bin (live preview) |
+| `[` / `]` | previous / next sibling folder with images |
 
 | Bin and mark | |
 |---|---|
 | `1` … `9`, `0` | put the image into that bin; the same key again takes it out |
 | `m` | mark / unmark — independent of the bins |
-| `v`, shift-click | select a range; bin keys, `m`, `r`, `y` then apply to all of it (one undo step) |
-| `a` | auto-advance on/off: binning moves on to the next image |
+| `v`, `Ctrl+A`, shift-click | select a range (or all shown); bin keys, `m`, `r`, `y`, `c` then apply to it (one undo step) |
+| `a` | auto-advance on/off: binning or marking moves on to the next image |
 | `u` / `U`, `Ctrl+R` | undo / redo binning, marking, ordering, rotating (never file operations) |
 
 | Views | |
 |---|---|
-| `Alt+1` … `Alt+9`, `Alt+0` | show only that bin |
+| `Alt+1` … `Alt+9`, `Alt+0` | show only that bin (status pills are also clickable) |
 | `Alt+M` | show only the marked images |
 | `Alt+U`, ``Alt+` `` | show only what isn't binned yet — a worklist that empties as you go |
 | `Alt+A`, `Esc` | show all images |
@@ -159,11 +168,12 @@ nothing is gone for good.
 | `Shift+←` `Shift+→`, `H` `L` | move the image backward / forward |
 | drag a thumbnail | move it onto another position |
 | `s` | manual order on / off for the current view |
-| `o` | what unsorted views go by: natural → date taken → date modified → size → name |
+| `o` / `O` | what unsorted views go by: natural → date taken → date modified → size → name (`O` reverses direction) |
 
 | Look closer | |
 |---|---|
 | `Enter`, `Space` | enlarge the preview (`Esc` to go back) |
+| `c` / `C` | 2-up A/B compare (pins A, step B with `←`/`→`; `C` re-pins A; `z` zooms & pans both in sync) |
 | `z` | actual pixels at the pointer; drag or `Shift`+arrows / `H J K L` pan; the position is kept from image to image |
 | `r` / `R` | rotate right / left — in the session only, until saved from the palette |
 | `i` | file and camera info (size, dates, camera, exposure) under the preview |
@@ -172,13 +182,13 @@ nothing is gone for good.
 
 | Act | |
 |---|---|
-| `Ctrl+O` | open another folder (new session) |
+| `Ctrl+O` | quick directory navigator (new session) |
 | `Ctrl+Shift+O` | add a folder to what is shown |
 | `:` or `Ctrl+K` | command palette |
 | `!` | shell command on the images shown |
 | `y` / `Y` | copy the path of the selected image(s) / of everything shown (kept after quitting via `wl-copy`, if installed) |
 | `?` | key sheet |
-| `q` | quit |
+| `q` | quit (asks before discarding bins, marks, or unsaved rotations; instant with `--print`) |
 
 ### Bins, marks and order
 
@@ -267,7 +277,7 @@ they are on disk.
 - Nothing is ever overwritten; copies are created exclusively.
 - In-place renames whose targets overlap their sources go through temporary
   names, and are rolled back if parking fails.
-- Every operation needs an explicit `y`.
+- Every operation needs a single explicit `y` keypress (no text box to submit).
 - omapic itself changes file contents only in *Save rotations* (the
   orientation value, nothing else). What a shell command does is up to you;
   you see exactly what will run before it does.

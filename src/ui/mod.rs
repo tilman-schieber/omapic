@@ -10,13 +10,14 @@ mod preview;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::cli::{Input, SortKey, file_name};
+use crate::cli::{self, Input, SortKey, file_name};
 use crate::model::{ImageId, MARKED, Session, UNBINNED, WORKSPACES, bin_label};
 use crate::theme::{self, Theme};
 use crate::thumbs::{Thumbnail, Thumbnailer};
@@ -26,24 +27,27 @@ use preview::{Preview, Shot};
 
 /// Thumbnails kept in memory; beyond this, off-screen ones are dropped again.
 const THUMB_CACHE: usize = 1200;
+const RECENT_DIRS: usize = 8;
 
 const HELP: &str = "\
 <b>←↓↑→</b>  <b>h j k l</b>      move around the grid
 <b>home end</b>  <b>g G</b>      first / last image
 <b>n</b>  <b>N</b>               next / previous binned image
+<b>/</b>                  jump to image by filename (live preview)
 <b>enter</b>  <b>space</b>       enlarge preview
-<b>r</b>  <b>R</b>               rotate right / left (in the session; save via <b>:</b>)
+<b>c</b>  <b>C</b>               2-up compare (pin A, browse B; C re-pins A)
 <b>z</b>                  actual pixels at the pointer; drag or shift+arrows / H J K L pan
+<b>r</b>  <b>R</b>               rotate right / left (in the session; save via <b>:</b>)
 <b>1</b> … <b>9</b>  <b>0</b>           put image into that workspace; same key again takes it out
 <b>m</b>                  mark / unmark — independent of the workspaces
-<b>v</b>                  select a range (also shift-click) to bin or mark in one go
-<b>a</b>                  auto-advance: binning moves on to the next image
+<b>v</b>  <b>ctrl+a</b>          select a range (or all shown; also shift-click)
+<b>a</b>                  auto-advance: binning / marking moves on to the next image
 <b>alt+1</b> … <b>alt+0</b>      show only that workspace
 <b>alt+a</b>  <b>esc</b>         show all images
 <b>alt+m</b>              show the marked images
 <b>alt+u</b>  <b>alt+`</b>       show what is not binned yet
 <b>s</b>                  manual sorting on / off
-<b>o</b>                  order by: natural → date taken → modified → size → name
+<b>o</b>  <b>O</b>               order by: natural → taken → modified → size → name (<b>O</b> reverses)
 <b>shift+←→</b>  <b>H L</b>      move image backward / forward
 <b>drag</b>               reorder thumbnails
 <b>u</b>  <b>U</b> / <b>ctrl+r</b>      undo / redo binning, ordering, rotating
@@ -51,8 +55,9 @@ const HELP: &str = "\
 <b>+</b>  <b>-</b>               larger / smaller thumbnails
 <b>f</b>                  file names under thumbnails
 <b>i</b>                  file and camera info under the preview
-<b>ctrl+o</b>             open another folder (a path ending in ** includes subfolders)
+<b>ctrl+o</b>             quick directory navigator (new session)
 <b>ctrl+shift+o</b>       add a folder to what is shown (or drop files on the window)
+<b>[</b>  <b>]</b>               previous / next sibling folder
 <b>:</b>  <b>ctrl+k</b>          commands
 <b>!</b>                  run a shell command on the images shown
 <b>?</b>                  this sheet
@@ -61,7 +66,7 @@ const HELP: &str = "\
 pub struct App {
     window: gtk::ApplicationWindow,
     session: RefCell<Session>,
-    /// One per image, indexed by `ImageId`; grows when files join the session.
+    /// One per image, indexed by `ImageId`; reset on `open()`.
     items: RefCell<Vec<ImageItem>>,
     store: gio::ListStore,
     selection: gtk::MultiSelection,
@@ -70,6 +75,7 @@ pub struct App {
     preview: Rc<Preview>,
     palette: Rc<Palette>,
     strip: gtk::Box,
+    folder_label: gtk::Label,
     info: gtk::Label,
     message: gtk::Label,
     message_generation: Cell<u64>,
@@ -81,6 +87,8 @@ pub struct App {
     /// Ids in the store, in display order.
     view: RefCell<Vec<ImageId>>,
     hovered: Cell<Option<ImageId>>,
+    /// Live preview override while browsing `/` jump matches.
+    jump_hovered: Cell<Option<ImageId>>,
     /// The keyboard took over: hovering doesn't preview until the pointer moves.
     hover_paused: Cell<bool>,
     /// Pointer position in window coordinates, as last seen over a cell.
@@ -89,7 +97,8 @@ pub struct App {
     /// What `y` put on the clipboard, to hand over when quitting.
     yanked: RefCell<Option<String>>,
     sort_key: Cell<SortKey>,
-    /// After binning an image, move on to the next one.
+    sort_reversed: Cell<bool>,
+    /// After binning or marking an image, move on to the next one.
     advance: Cell<bool>,
     /// Frame and file name label of every grid cell built so far.
     cells: RefCell<Vec<(glib::WeakRef<gtk::AspectFrame>, glib::WeakRef<gtk::Label>)>>,
@@ -99,6 +108,16 @@ pub struct App {
     scale: i32,
     decoded_for: Cell<i32>,
     enlarged: Cell<bool>,
+    /// Whether the preview was already enlarged before entering 2-up compare mode.
+    compare_was_enlarged: Cell<bool>,
+    /// Active folder for directory navigation, sibling stepping, and status/title.
+    current_dir: RefCell<PathBuf>,
+    /// Recently opened folders during this run (never persisted to disk).
+    recent_dirs: RefCell<VecDeque<PathBuf>>,
+    /// Common ancestor when session images span multiple directories.
+    multi_root: RefCell<Option<PathBuf>>,
+    /// Started with `--print` / `--print0`: `q` exits immediately without asking.
+    print_mode: bool,
     syncing: Cell<bool>,
     css: gtk::CssProvider,
     theme_monitor: RefCell<Option<gio::FileMonitor>>,
@@ -116,7 +135,24 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         .unwrap_or(1);
     let (thumbs, thumb_results) = Thumbnailer::new(grid::CELL * scale);
 
-    let items: Vec<ImageItem> = (0..input.paths.len()).map(ImageItem::new).collect();
+    let current_dir = input
+        .dir
+        .clone()
+        .or_else(|| input.paths.first().and_then(|p| p.parent().map(PathBuf::from)))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let multi_root = cli::multi_folder_root(&input.paths);
+    let items: Vec<ImageItem> = input
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(id, path)| {
+            let item = ImageItem::new(id);
+            item.set_name(cli::display_name(path, multi_root.as_deref()));
+            item
+        })
+        .collect();
+
     let store = gio::ListStore::new::<ImageItem>();
     let selection = gtk::MultiSelection::new(Some(store.clone()));
     let grid = gtk::GridView::builder()
@@ -152,6 +188,11 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
     scroller.set_size_request(grid::CELL + 40, -1);
 
     let strip = gtk::Box::builder().spacing(2).css_classes(["strip"]).build();
+    let folder_label = gtk::Label::builder()
+        .ellipsize(gtk::pango::EllipsizeMode::Start)
+        .max_width_chars(30)
+        .css_classes(["folder"])
+        .build();
     let info = gtk::Label::builder().css_classes(["info"]).build();
     let message = gtk::Label::builder()
         .hexpand(true)
@@ -161,6 +202,7 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         .build();
     let status = gtk::Box::builder().spacing(14).css_classes(["status"]).build();
     status.append(&strip);
+    status.append(&folder_label);
     status.append(&info);
     status.append(&message);
 
@@ -191,6 +233,11 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         session.select(input.select);
     }
 
+    let mut recent_dirs = VecDeque::new();
+    if current_dir.is_dir() {
+        recent_dirs.push_front(current_dir.clone());
+    }
+
     let app = Rc::new(App {
         window,
         session: RefCell::new(session),
@@ -202,6 +249,7 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         preview,
         palette,
         strip,
+        folder_label,
         info,
         message,
         message_generation: Cell::new(0),
@@ -211,17 +259,24 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
         bound: RefCell::default(),
         view: RefCell::default(),
         hovered: Cell::new(None),
+        jump_hovered: Cell::new(None),
         hover_paused: Cell::new(false),
         pointer: Cell::new(None),
         show_names: Cell::new(false),
         yanked: RefCell::default(),
         sort_key: Cell::new(SortKey::Input),
+        sort_reversed: Cell::new(false),
         advance: Cell::new(false),
         cells: RefCell::default(),
         cell_size: Cell::new(grid::CELL),
         scale,
         decoded_for: Cell::new(grid::CELL),
         enlarged: Cell::new(false),
+        compare_was_enlarged: Cell::new(false),
+        current_dir: RefCell::new(current_dir),
+        recent_dirs: RefCell::new(recent_dirs),
+        multi_root: RefCell::new(multi_root),
+        print_mode: print.is_some(),
         syncing: Cell::new(false),
         css,
         theme_monitor: RefCell::default(),
@@ -231,6 +286,7 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>) 
     app.watch_theme();
     app.grid.set_factory(Some(&grid::factory(&app)));
     app.connect_signals();
+    app.update_title();
     app.sync();
 
     let weak = Rc::downgrade(&app);
@@ -288,6 +344,19 @@ impl App {
         let app = self.clone();
         keys.connect_key_pressed(move |_, key, _, state| app.key(key, state));
         self.window.add_controller(keys);
+
+        // Clicking the folder indicator opens the quick directory navigator.
+        let folder_click = gtk::GestureClick::new();
+        let weak = Rc::downgrade(self);
+        folder_click.connect_released(move |_, _, _, _| {
+            if let Some(app) = weak.upgrade() {
+                if !app.palette.is_open() {
+                    glib::spawn_future_local(commands::run_open(app));
+                }
+            }
+        });
+        self.folder_label.add_controller(folder_click);
+        self.folder_label.set_cursor_from_name(Some("pointer"));
 
         // Clicks: plain selects, shift/ctrl-click mark a range.
         let weak = Rc::downgrade(self);
@@ -389,6 +458,40 @@ impl App {
 
     // ── session → widgets ────────────────────────────────────────────────
 
+    fn update_title(&self) {
+        let dir = self.current_dir.borrow();
+        let short = cli::short_path(&dir);
+        let multi = self.multi_root.borrow().is_some();
+        let suffix = if multi { "/**" } else { "" };
+        self.folder_label.set_label(&format!("{short}{suffix}"));
+        self.folder_label.set_tooltip_text(Some(&format!("{}{suffix} (click or Ctrl+O to switch)", dir.display())));
+        self.window.set_title(Some(&format!("omapic — {short}{suffix}")));
+    }
+
+    /// Recompute `multi_root` and update every `ImageItem`'s displayed name.
+    /// Called only when paths change (open, add, move, rename, remove).
+    pub(super) fn refresh_names(&self) {
+        let session = self.session.borrow();
+        let live_paths: Vec<PathBuf> = session.images().iter().filter(|e| !e.removed).map(|e| e.path.clone()).collect();
+        let root = cli::multi_folder_root(&live_paths);
+        self.multi_root.replace(root.clone());
+        for (item, entry) in self.items.borrow().iter().zip(session.images()) {
+            if entry.removed {
+                continue;
+            }
+            let name = cli::display_name(&entry.path, root.as_deref());
+            if item.name() != name {
+                item.set_name(name);
+            }
+        }
+        drop(session);
+        self.update_title();
+    }
+
+    fn display_name_of(&self, path: &std::path::Path) -> String {
+        cli::display_name(path, self.multi_root.borrow().as_deref())
+    }
+
     /// Bring store, selection, preview and status in line with the session.
     fn sync(self: &Rc<Self>) {
         let want = self.session.borrow().visible();
@@ -412,6 +515,9 @@ impl App {
             *have = want;
         }
         for (item, entry) in self.items.borrow().iter().zip(self.session.borrow().images()) {
+            if entry.removed {
+                continue;
+            }
             let ws = entry.workspace.map_or(0, u32::from);
             if item.workspace() != ws {
                 item.set_workspace(ws);
@@ -427,9 +533,21 @@ impl App {
                 }
                 item.set_turns(wanted as u32);
             }
-            let name = file_name(&entry.path);
-            if item.name() != name {
-                item.set_name(name); // files get renamed by commands
+        }
+        // Keep the pinned compare reference in sync if it was rotated, renamed, or removed.
+        if let Some(ref_id) = self.preview.compare_id() {
+            let ref_shot = {
+                let session = self.session.borrow();
+                session.images().get(ref_id).filter(|e| !e.removed).map(|e| Shot {
+                    id: ref_id,
+                    path: e.path.clone(),
+                    label: self.display_name_of(&e.path),
+                    turns: e.rotation,
+                })
+            };
+            match ref_shot {
+                Some(shot) => self.preview.set_compare(Some(shot), self.item(ref_id).texture()),
+                None => self.exit_compare(),
             }
         }
         self.syncing.set(true);
@@ -467,15 +585,20 @@ impl App {
     fn update_preview(self: &Rc<Self>) {
         let session = self.session.borrow();
         let target = self
-            .hovered
+            .jump_hovered
             .get()
-            .filter(|_| !self.enlarged.get())
+            .or_else(|| self.hovered.get().filter(|_| !self.enlarged.get()))
             .or(session.selected());
         match target {
             Some(id) => {
                 let shot = |id: ImageId| {
                     let entry = session.image(id);
-                    Shot { id, path: entry.path.clone(), turns: entry.rotation }
+                    Shot {
+                        id,
+                        path: entry.path.clone(),
+                        label: self.display_name_of(&entry.path),
+                        turns: entry.rotation,
+                    }
                 };
                 // Stepping with the keyboard: have both neighbours ready.
                 let mut neighbours = Vec::new();
@@ -496,41 +619,53 @@ impl App {
         }
     }
 
-    fn update_status(&self) {
+    fn update_status(self: &Rc<Self>) {
         let session = self.session.borrow();
         while let Some(child) = self.strip.first_child() {
             self.strip.remove(&child);
         }
+        let add_pill = |label_text: String, classes: &[&str], view_id: u8, active: bool| {
+            let label = gtk::Label::builder().label(label_text).css_classes(classes).build();
+            if active {
+                label.add_css_class("active");
+            }
+            label.set_cursor_from_name(Some("pointer"));
+            let click = gtk::GestureClick::new();
+            let weak = Rc::downgrade(self);
+            click.connect_released(move |_, _, _, _| {
+                if let Some(app) = weak.upgrade() {
+                    if !app.palette.is_open() {
+                        app.show_workspace(view_id);
+                    }
+                }
+            });
+            label.add_controller(click);
+            self.strip.append(&label);
+        };
         for view in 0..=WORKSPACES {
             let count = if view == 0 { session.len() } else { session.workspace_count(view) };
             if view != 0 && count == 0 && session.active() != view {
                 continue;
             }
             let text = if view == 0 { format!("all {count}") } else { format!("{}:{count}", bin_label(view)) };
-            let label = gtk::Label::builder().label(text).css_classes(["ws"]).build();
-            if session.active() == view {
-                label.add_css_class("active");
-            }
-            self.strip.append(&label);
+            add_pill(text, &["ws"], view, session.active() == view);
         }
         let marked = session.mark_count();
         if marked > 0 || session.active() == MARKED {
-            let label = gtk::Label::builder().label(format!("● {marked}")).css_classes(["ws", "marked"]).build();
-            if session.active() == MARKED {
-                label.add_css_class("active");
-            }
-            self.strip.append(&label);
+            add_pill(format!("● {marked}"), &["ws", "marked"], MARKED, session.active() == MARKED);
         }
         let unbinned = session.unbinned_count();
         if session.active() == UNBINNED || (unbinned > 0 && unbinned < session.len()) {
-            let label = gtk::Label::builder().label(format!("unbinned {unbinned}")).css_classes(["ws"]).build();
-            if session.active() == UNBINNED {
-                label.add_css_class("active");
-            }
-            self.strip.append(&label);
+            add_pill(format!("unbinned {unbinned}"), &["ws"], UNBINNED, session.active() == UNBINNED);
         }
         let position = self.selected_position().map_or(0, |p| p + 1);
-        let sort = if session.manual_sort() { "manual" } else { self.sort_key.get().label() };
+        let sort = if session.manual_sort() {
+            "manual".to_string()
+        } else if self.sort_reversed.get() {
+            format!("{} ↓", self.sort_key.get().label())
+        } else {
+            self.sort_key.get().label().to_string()
+        };
         let advance = if self.advance.get() { "  ·  bin→next" } else { "" };
         let rotated = match session.pending_rotations() {
             0 => String::new(),
@@ -562,16 +697,22 @@ impl App {
         let count = format!("bin {marked} images");
         let unbin_key;
         if session.has_range() {
-            hints.extend([("0-9", count.as_str()), ("same key", "unbin"), ("m", "mark"), ("v esc", "end range")]);
+            hints.extend([("0-9", count.as_str()), ("same key", "unbin"), ("m", "mark"), ("c", "compare"), ("v esc", "end range")]);
         } else if self.view.borrow().is_empty() {
             if in_workspace {
                 hints.push(("esc", "all images"));
+            }
+        } else if self.preview.is_comparing() {
+            if self.preview.is_actual_size() {
+                hints.extend([("drag / shift+←↓↑→", "pan both"), ("z", "fit"), ("←→", "step B"), ("C", "pin A"), ("c esc", "done")]);
+            } else {
+                hints.extend([("←→", "step B"), ("C", "pin A"), ("z", "1:1 sync"), ("0-9", "bin B"), ("c esc", "done")]);
             }
         } else if self.enlarged.get() {
             if self.preview.is_actual_size() {
                 hints.extend([("drag / shift+←↓↑→", "pan"), ("z", "fit"), ("←→", "compare")]);
             } else {
-                hints.extend([("←→", "browse"), ("z", "1:1"), ("r", "rotate"), ("0-9", "bin"), ("esc", "back")]);
+                hints.extend([("←→", "browse"), ("c", "compare"), ("z", "1:1"), ("r", "rotate"), ("0-9", "bin"), ("esc", "back")]);
             }
         } else {
             let binned_view = (1..=WORKSPACES).contains(&session.active());
@@ -590,7 +731,7 @@ impl App {
             if in_workspace {
                 hints.extend([("esc", "all"), (":", "actions")]);
             } else {
-                hints.extend([("alt+0-9", "show bin"), ("alt+m", "marked"), ("enter", "enlarge"), (":", "commands")]);
+                hints.extend([("alt+0-9", "show bin"), ("ctrl+o", "folders"), ("/", "jump"), (":", "commands")]);
             }
         }
         let markup: Vec<String> = hints
@@ -630,9 +771,13 @@ impl App {
 
     fn cell_bound(&self, item: &ImageItem, position: usize) {
         let id = item.id() as usize;
+        let session = self.session.borrow();
+        if id >= session.images().len() || session.image(id).removed {
+            return;
+        }
         self.bound.borrow_mut().insert(id);
         if !item.sharp() && !item.failed() {
-            let path = self.session.borrow().image(id).path.clone();
+            let path = session.image(id).path.clone();
             self.thumbs.request(id, path, position, item.texture().is_some());
         }
     }
@@ -651,7 +796,13 @@ impl App {
         self.thumbs.cancel(id);
     }
 
-    fn thumbnail_ready(&self, Thumbnail { id, texture, sharp }: Thumbnail) {
+    fn thumbnail_ready(&self, Thumbnail { id, texture, sharp, generation }: Thumbnail) {
+        if generation != self.thumbs.generation() {
+            return;
+        }
+        if id >= self.items.borrow().len() {
+            return;
+        }
         let item = &self.item(id);
         let Some(texture) = texture else {
             item.set_failed(true);
@@ -674,7 +825,7 @@ impl App {
             let Some(old) = order.pop_front() else { break };
             if self.bound.borrow().contains(&old) {
                 spared.push(old);
-            } else {
+            } else if old < self.items.borrow().len() {
                 self.item(old).set_texture(gdk::Texture::NONE);
                 self.item(old).set_sharp(false);
             }
@@ -737,6 +888,40 @@ impl App {
         self.session.borrow_mut().select(id);
         self.hovered.set(None);
         self.sync();
+    }
+
+    pub(super) fn select_id(self: &Rc<Self>, id: ImageId) {
+        self.session.borrow_mut().clear_range();
+        self.session.borrow_mut().select(Some(id));
+        self.hovered.set(None);
+        self.sync();
+    }
+
+    pub(super) fn jump_preview(self: &Rc<Self>, id: Option<ImageId>) {
+        if self.jump_hovered.replace(id) != id {
+            self.update_preview();
+        }
+    }
+
+    pub(super) fn jump_entries(&self) -> Vec<(ImageId, String, String)> {
+        let session = self.session.borrow();
+        let root = self.multi_root.borrow();
+        self.view
+            .borrow()
+            .iter()
+            .map(|&id| {
+                let entry = session.image(id);
+                let label = cli::display_name(&entry.path, root.as_deref());
+                let mut tags = Vec::new();
+                if let Some(ws) = entry.workspace {
+                    tags.push(format!("bin {}", bin_label(ws)));
+                }
+                if entry.mark {
+                    tags.push("●".into());
+                }
+                (id, label, tags.join(" · "))
+            })
+            .collect()
     }
 
     fn navigate(self: &Rc<Self>, columns: isize, rows: isize) {
@@ -828,6 +1013,9 @@ impl App {
             item.set_failed(false);
             self.preview.forget(id);
         }
+        if !vanished.is_empty() {
+            self.refresh_names();
+        }
         self.sync();
         let view = self.view.borrow();
         for &id in ids.iter().filter(|id| self.bound.borrow().contains(id)) {
@@ -855,21 +1043,24 @@ impl App {
 
     /// Image files that appeared in the session's folders (made by a shell
     /// command) join the session, unbinned, at the end.
-    pub(super) fn add_images(self: &Rc<Self>, paths: Vec<std::path::PathBuf>) -> Vec<ImageId> {
-        let known: HashSet<std::path::PathBuf> =
+    pub(super) fn add_images(self: &Rc<Self>, paths: Vec<PathBuf>) -> Vec<ImageId> {
+        let known: HashSet<PathBuf> =
             self.session.borrow().images().iter().filter(|e| !e.removed).map(|e| e.path.clone()).collect();
         let new: Vec<_> = paths.into_iter().filter(|p| !known.contains(p)).collect();
         let ids = self.session.borrow_mut().add(new);
         self.items.borrow_mut().extend(ids.iter().map(|&id| ImageItem::new(id)));
-        if !ids.is_empty() && self.sort_key.get() != SortKey::Input {
-            self.apply_sort_key(); // slot them in where the current order wants them
+        if !ids.is_empty() {
+            self.refresh_names();
+            if self.sort_key.get() != SortKey::Input || self.sort_reversed.get() {
+                self.apply_sort_key(); // slot them in where the current order wants them
+            }
         }
         ids
     }
 
     /// More images for the running session (palette, or dropped on the
     /// window). They join the view on screen: a bin, the marks, or just all.
-    pub(super) fn add_and_show(self: &Rc<Self>, paths: Vec<std::path::PathBuf>) -> usize {
+    pub(super) fn add_and_show(self: &Rc<Self>, paths: Vec<PathBuf>) -> usize {
         let ids = self.add_images(paths);
         if let Some(&first) = ids.first() {
             let mut session = self.session.borrow_mut();
@@ -881,46 +1072,81 @@ impl App {
         ids.len()
     }
 
+    fn remember_dir(&self, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        let mut recent = self.recent_dirs.borrow_mut();
+        recent.retain(|d| d != &dir);
+        recent.push_front(dir);
+        recent.truncate(RECENT_DIRS);
+    }
+
     /// Start a new session in this window. The caller has made sure nothing
     /// is lost that the user wants to keep.
     pub(super) fn open(self: &Rc<Self>, input: Input) -> usize {
-        self.preview.clear();
+        let new_dir = input
+            .dir
+            .clone()
+            .or_else(|| input.paths.first().and_then(|p| p.parent().map(PathBuf::from)));
+        self.thumbs.reset();
+        self.preview.reset();
         self.thumb_order.borrow_mut().clear();
+        self.bound.borrow_mut().clear();
+        self.view.borrow_mut().clear();
+        self.syncing.set(true);
+        self.store.remove_all();
+        self.syncing.set(false);
         for item in self.items.borrow().iter() {
-            item.set_texture(gdk::Texture::NONE); // the old thumbnails are dead weight now
+            item.set_texture(gdk::Texture::NONE);
             item.set_sharp(false);
         }
         let ids = self.session.borrow_mut().replace(input.paths);
-        self.items.borrow_mut().extend(ids.iter().map(|&id| ImageItem::new(id)));
+        let new_items: Vec<ImageItem> = ids.iter().map(|&id| ImageItem::new(id)).collect();
+        self.items.replace(new_items);
         if let Some(&id) = input.select.and_then(|index| ids.get(index)) {
             self.session.borrow_mut().select(Some(id));
+        }
+        if let Some(dir) = new_dir {
+            self.remember_dir(dir.clone());
+            self.current_dir.replace(dir);
         }
         if self.enlarged.get() {
             self.toggle_enlarged();
         }
         self.hovered.set(None);
+        self.jump_hovered.set(None);
+        self.refresh_names();
         self.sync();
-        if !ids.is_empty() && self.sort_key.get() != SortKey::Input {
+        if !ids.is_empty() && (self.sort_key.get() != SortKey::Input || self.sort_reversed.get()) {
             self.apply_sort_key();
         }
         ids.len()
     }
 
-    /// Where path prompts start: the folder of the selected image, else the
-    /// working directory.
+    pub(super) fn current_dir(&self) -> PathBuf {
+        self.current_dir.borrow().clone()
+    }
+
+    pub(super) fn recent_dirs(&self) -> Vec<PathBuf> {
+        self.recent_dirs.borrow().iter().cloned().collect()
+    }
+
+    /// Where path prompts start: the active folder (or the selected image's folder).
     pub(super) fn current_folder(&self) -> String {
-        let session = self.session.borrow();
-        let folder = session
-            .selected()
-            .and_then(|id| session.image(id).path.parent().map(std::path::PathBuf::from))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| "/".into());
+        let folder = {
+            let session = self.session.borrow();
+            session
+                .selected()
+                .and_then(|id| session.image(id).path.parent().map(PathBuf::from))
+                .unwrap_or_else(|| self.current_dir.borrow().clone())
+        };
         format!("{}/", folder.display().to_string().trim_end_matches('/'))
     }
 
     /// Files and folders dropped from a file manager join the session — or
     /// become it, if there is none yet.
-    fn dropped(self: &Rc<Self>, paths: Vec<std::path::PathBuf>) {
+    fn dropped(self: &Rc<Self>, paths: Vec<PathBuf>) {
         let args: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let count = if self.session.borrow().len() == 0 {
             self.open(crate::cli::resolve(&args, false))
@@ -965,7 +1191,18 @@ impl App {
 
     /// `m`: the one non-exclusive set, on top of whatever bin an image is in.
     fn toggle_mark(self: &Rc<Self>) {
-        self.session.borrow_mut().toggle_mark();
+        let marked = self.session.borrow().selection();
+        let Some(&last) = marked.last() else { return };
+        let will_mark = !marked.iter().all(|&id| self.session.borrow().image(id).mark);
+        let after = self.view.borrow().iter().position(|&x| x == last).map(|p| p + 1);
+        let next = after.and_then(|p| self.view.borrow().get(p).copied());
+        let mut session = self.session.borrow_mut();
+        session.toggle_mark();
+        let still_here = session.selected().is_some_and(|id| marked.contains(&id));
+        if self.advance.get() && will_mark && still_here && next.is_some() {
+            session.select(next);
+        }
+        drop(session);
         self.hovered.set(None);
         self.sync();
     }
@@ -973,6 +1210,20 @@ impl App {
     fn toggle_range(self: &Rc<Self>) {
         self.session.borrow_mut().toggle_range();
         self.sync();
+    }
+
+    /// `Ctrl+A`: select everything in the active view as a range.
+    fn select_all(self: &Rc<Self>) {
+        let view = self.view.borrow();
+        let (Some(&first), Some(&last)) = (view.first(), view.last()) else { return };
+        let count = view.len();
+        drop(view);
+        self.session.borrow_mut().select_range(first, last);
+        self.hovered.set(None);
+        self.sync();
+        if count > 1 {
+            self.say(&format!("{count} images selected"), false);
+        }
     }
 
     fn toggle_advance(self: &Rc<Self>) {
@@ -1004,18 +1255,33 @@ impl App {
         self.apply_sort_key();
     }
 
-    /// (Re-)establish the natural order for the current sort key.
+    /// `O`: reverse the current unsorted order (e.g. newest or largest first).
+    fn toggle_sort_reverse(self: &Rc<Self>) {
+        self.sort_reversed.set(!self.sort_reversed.get());
+        self.apply_sort_key();
+    }
+
+    /// (Re-)establish the natural order for the current sort key and direction.
     fn apply_sort_key(self: &Rc<Self>) {
         let key = self.sort_key.get();
-        let paths: Vec<std::path::PathBuf> = self.session.borrow().images().iter().map(|e| e.path.clone()).collect();
+        let reversed = self.sort_reversed.get();
+        let generation = self.thumbs.generation();
+        let paths: Vec<PathBuf> = self.session.borrow().images().iter().map(|e| e.path.clone()).collect();
         let app = self.clone();
         glib::spawn_future_local(async move {
-            let Ok(order) = gio::spawn_blocking(move || crate::cli::order(&paths, key)).await else { return };
-            if app.sort_key.get() == key {
+            let Ok(mut order) = gio::spawn_blocking(move || crate::cli::order(&paths, key)).await else { return };
+            if app.thumbs.generation() != generation {
+                return;
+            }
+            if app.sort_key.get() == key && app.sort_reversed.get() == reversed {
+                if reversed {
+                    order.reverse();
+                }
                 app.session.borrow_mut().set_natural_order(order);
                 app.sync();
                 if app.session.borrow().manual_sort() {
-                    app.say(&format!("other views are now {}; this one is arranged by hand", key.label()), false);
+                    let dir = if reversed { " ↓" } else { "" };
+                    app.say(&format!("other views are now {}{dir}; this one is arranged by hand", key.label()), false);
                 }
             }
         });
@@ -1098,6 +1364,78 @@ impl App {
         });
     }
 
+    // ── 2-up compare mode ────────────────────────────────────────────────
+
+    fn pin_as_compare(self: &Rc<Self>, id: ImageId) {
+        let shot = {
+            let session = self.session.borrow();
+            let entry = session.image(id);
+            Shot { id, path: entry.path.clone(), label: self.display_name_of(&entry.path), turns: entry.rotation }
+        };
+        self.preview.set_compare(Some(shot), self.item(id).texture());
+    }
+
+    /// `c`: toggle 2-up compare mode. Uses range ends if a range is active,
+    /// otherwise pins the selected image as A and steps B to the next image.
+    fn toggle_compare(self: &Rc<Self>) {
+        if self.preview.is_comparing() {
+            self.exit_compare();
+            return;
+        }
+        let (selected, anchor) = {
+            let s = self.session.borrow();
+            (s.selected(), s.anchor())
+        };
+        let Some(selected) = selected else { return };
+        self.compare_was_enlarged.set(self.enlarged.get());
+
+        if let Some(anchor) = anchor.filter(|&a| a != selected) {
+            self.session.borrow_mut().clear_range();
+            self.pin_as_compare(anchor);
+        } else {
+            self.pin_as_compare(selected);
+            // Step B to the neighbour so you immediately see two different frames.
+            let next = {
+                let view = self.view.borrow();
+                view.iter()
+                    .position(|&x| x == selected)
+                    .and_then(|pos| view.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| view.get(p))))
+                    .copied()
+            };
+            if let Some(next) = next {
+                self.session.borrow_mut().select(Some(next));
+            }
+        }
+        if !self.enlarged.get() {
+            self.toggle_enlarged();
+        }
+        self.hovered.set(None);
+        self.sync();
+    }
+
+    /// `C`: re-pin the currently selected image as the A reference.
+    fn repin_compare(self: &Rc<Self>) {
+        let Some(selected) = self.session.borrow().selected() else { return };
+        if !self.preview.is_comparing() {
+            self.compare_was_enlarged.set(self.enlarged.get());
+            if !self.enlarged.get() {
+                self.toggle_enlarged();
+            }
+        }
+        self.pin_as_compare(selected);
+        self.update_hints();
+        self.say("pinned as A", false);
+    }
+
+    fn exit_compare(self: &Rc<Self>) {
+        self.preview.set_compare(None, None);
+        if self.enlarged.get() && !self.compare_was_enlarged.get() {
+            self.toggle_enlarged();
+        } else {
+            self.update_hints();
+        }
+    }
+
     /// `z`: actual pixels ↔ fit, enlarging the preview first if need be.
     fn toggle_actual_size(self: &Rc<Self>) {
         if self.preview.is_actual_size() {
@@ -1119,6 +1457,7 @@ impl App {
             self.preview.root.add_css_class("enlarged");
         } else {
             self.preview.root.remove_css_class("enlarged");
+            self.preview.set_compare(None, None);
             self.preview.fit();
             self.grid.grab_focus();
         }
@@ -1159,6 +1498,7 @@ impl App {
             (Key::m, _) if alt && !ctrl => self.show_workspace(MARKED),
             (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
             (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
+            (Key::a, _) if ctrl && !alt => self.select_all(),
             (Key::k, _) if ctrl => self.palette.open_commands(),
             (Key::O, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_add(self.clone()));
@@ -1169,13 +1509,31 @@ impl App {
             (Key::r, _) if ctrl && !alt => self.undo(true),
             _ if ctrl || alt => return glib::Propagation::Proceed,
             (Key::colon, _) => self.palette.open_commands(),
+            (Key::slash, _) => {
+                glib::spawn_future_local(commands::run_jump(self.clone()));
+            }
+            (Key::bracketleft, _) => {
+                glib::spawn_future_local(commands::step_sibling(self.clone(), false));
+            }
+            (Key::bracketright, _) => {
+                glib::spawn_future_local(commands::step_sibling(self.clone(), true));
+            }
             (Key::exclam, _) => {
                 glib::spawn_future_local(commands::run_shell(self.clone()));
             }
             (Key::question, _) => self.palette.open_help(),
-            (Key::q, _) => self.window.close(),
+            (Key::q, _) => {
+                if self.print_mode {
+                    self.window.close();
+                } else {
+                    glib::spawn_future_local(commands::confirm_quit(self.clone()));
+                }
+            }
             (Key::s, _) => self.toggle_sort(),
             (Key::o, _) => self.cycle_sort_key(),
+            (Key::O, _) => self.toggle_sort_reverse(),
+            (Key::c, _) => self.toggle_compare(),
+            (Key::C, _) => self.repin_compare(),
             (Key::y, _) => self.yank(false),
             (Key::Y, _) => self.yank(true),
             (Key::r, _) => self.rotate(1),
@@ -1213,6 +1571,7 @@ impl App {
             (Key::Return | Key::KP_Enter | Key::space, _) => self.toggle_enlarged(),
             (Key::z, _) => self.toggle_actual_size(),
             (Key::Escape, _) if self.preview.is_actual_size() => self.toggle_actual_size(),
+            (Key::Escape, _) if self.preview.is_comparing() => self.exit_compare(),
             (Key::Escape, _) if self.enlarged.get() => self.toggle_enlarged(),
             (Key::Escape, _) if self.session.borrow().active() != 0 => self.show_workspace(0),
             _ => return glib::Propagation::Proceed,
@@ -1223,7 +1582,7 @@ impl App {
     // ── for commands ─────────────────────────────────────────────────────
 
     /// Paths of the images on screen, in display order.
-    fn visible_files(&self) -> Vec<(ImageId, std::path::PathBuf)> {
+    fn visible_files(&self) -> Vec<(ImageId, PathBuf)> {
         let session = self.session.borrow();
         self.view.borrow().iter().map(|&id| (id, session.image(id).path.clone())).collect()
     }
