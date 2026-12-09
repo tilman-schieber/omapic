@@ -19,7 +19,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::cli::{self, Input, SortKey, file_name};
-use crate::meta;
+use crate::{history, meta};
 use crate::model::{ImageId, MARKED, Session, UNBINNED, WORKSPACES, bin_label};
 use crate::theme::{self, Theme};
 use crate::thumbs::{Thumbnail, Thumbnailer};
@@ -30,7 +30,7 @@ use preview::{Preview, Shot};
 
 /// Thumbnails kept in memory; beyond this, off-screen ones are dropped again.
 const THUMB_CACHE: usize = 1200;
-const RECENT_DIRS: usize = 8;
+const RECENT_DIRS: usize = 24;
 
 const HELP: &str = "\
 <b>←↓↑→</b>  <b>h j k l</b>      move around the grid
@@ -63,6 +63,7 @@ const HELP: &str = "\
 <b>i</b>                  file, camera and AI metadata under the preview
 <b>b</b>                  face bounding boxes on the preview (click any box to name/reject)
 <b>ctrl+o</b>             quick directory navigator (new session)
+<b>alt+o</b>              recently visited folders
 <b>ctrl+shift+o</b>       add a folder to what is shown (or drop files on the window)
 <b>[</b>  <b>]</b>               previous / next sibling folder
 <b>:</b>  <b>ctrl+k</b>          commands
@@ -241,15 +242,25 @@ pub fn build(application: &gtk::Application, input: Input, print: Option<char>, 
     let css = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
+    let has_initial_images = !input.paths.is_empty();
     let mut session = Session::new(input.paths);
     session.set_active(0);
     if input.select.is_some() {
         session.select(input.select);
     }
 
-    let mut recent_dirs = VecDeque::new();
-    if current_dir.is_dir() {
+    let mut recent_dirs: VecDeque<PathBuf> = history::recent_folders_path()
+        .as_deref()
+        .map(history::load_recent_folders)
+        .unwrap_or_default()
+        .into();
+    if has_initial_images && current_dir.is_dir() {
+        recent_dirs.retain(|d| d != &current_dir);
         recent_dirs.push_front(current_dir.clone());
+        recent_dirs.truncate(RECENT_DIRS);
+        if let Some(path) = history::recent_folders_path() {
+            let _ = history::remember_folder(&path, &current_dir);
+        }
     }
 
     let app = Rc::new(App {
@@ -1197,10 +1208,14 @@ impl App {
         if !dir.is_dir() {
             return;
         }
+        let abs = std::path::absolute(&dir).unwrap_or(dir);
         let mut recent = self.recent_dirs.borrow_mut();
-        recent.retain(|d| d != &dir);
-        recent.push_front(dir);
+        recent.retain(|d| d != &abs);
+        recent.push_front(abs.clone());
         recent.truncate(RECENT_DIRS);
+        if let Some(path) = history::recent_folders_path() {
+            let _ = history::remember_folder(&path, &abs);
+        }
     }
 
     /// Start a new session in this window. The caller has made sure nothing
@@ -1626,6 +1641,9 @@ impl App {
             (Key::a, _) if alt && !ctrl => self.show_workspace(0),
             (Key::m, _) if alt && !ctrl => self.show_workspace(MARKED),
             (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
+            (Key::o, _) if alt && !ctrl => {
+                glib::spawn_future_local(commands::run_recent(self.clone()));
+            }
             (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
             (Key::a, _) if ctrl && !alt => self.select_all(),
             (Key::f, _) if ctrl && !alt => {

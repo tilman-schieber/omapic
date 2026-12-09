@@ -188,6 +188,7 @@ nothing is gone for good.
 | Act | |
 |---|---|
 | `Ctrl+O` | quick directory navigator (new session) |
+| `Alt+O` | recently visited folders (persisted across runs) |
 | `Ctrl+Shift+O` | add a folder to what is shown |
 | `:` or `Ctrl+K` | command palette |
 | `!` | shell command on the images shown |
@@ -258,8 +259,9 @@ refreshed, images whose files are gone leave the session, and image files
 the command created in those folders (`{.}_web.jpg`, `strip.jpg`, …) join it,
 unbinned.
 
-The history (`~/.local/state/omapic/shell-history`) is the only thing omapic
-ever stores, and it holds commands, not anything about your images.
+The shell command history (`~/.local/state/omapic/shell-history`) and recently
+visited folders (`~/.local/state/omapic/recent-folders`) are the only things
+omapic ever stores — tool convenience only, never anything about your images.
 
 ### Filtering & AI metadata index
 

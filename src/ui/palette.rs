@@ -21,6 +21,8 @@ enum Mode {
     Confirm { default: bool },
     /// Interactive directory browser with live filtering and subfolder summaries.
     Dir { allow_recursive: bool },
+    /// Fuzzy picker over recently visited folders (`Alt+O`).
+    RecentDirs,
     /// A prompt with a list of lines to pick from: history and suggestions.
     Pick,
     /// Live boolean filter with co-occurring `@person` / `#tag` facet completion.
@@ -165,6 +167,7 @@ impl Palette {
                 match p.mode.get() {
                     Mode::Commands | Mode::Pick => p.refilter(),
                     Mode::Dir { .. } => p.refresh_dirs(),
+                    Mode::RecentDirs => p.refresh_recent_dirs(),
                     Mode::Filter => p.refresh_filter(),
                     _ => {}
                 }
@@ -250,6 +253,20 @@ impl Palette {
         rx.recv().await.ok().flatten()
     }
 
+    /// Fuzzy picker over recently visited folders (`Alt+O`), with live image counts.
+    pub async fn ask_recent_dir(
+        self: &Rc<Self>,
+        title: &str,
+        recent: Vec<PathBuf>,
+    ) -> Option<DirChoice> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.dir_reply.replace(Some(tx));
+        self.dir_recent.replace(recent);
+        self.show(Mode::RecentDirs, title, "");
+        self.refresh_recent_dirs();
+        rx.recv().await.ok().flatten()
+    }
+
     /// Live boolean filter prompt with co-occurring `@person` / `#tag` facet completion.
     pub async fn ask_filter(
         &self,
@@ -302,7 +319,7 @@ impl Palette {
         self.title.set_label(title);
         self.title.set_visible(!title.is_empty());
         let has_entry = !matches!(mode, Mode::Help | Mode::Confirm { .. });
-        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
+        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::RecentDirs | Mode::Filter);
         self.entry.set_visible(has_entry);
         self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
@@ -318,6 +335,7 @@ impl Palette {
             Mode::Dir { allow_recursive: false } => {
                 "↑↓ browse · →/tab enter dir · shift+tab up · enter accept · esc cancel"
             }
+            Mode::RecentDirs => "↑↓ pick · enter open · shift+enter recursive · esc cancel",
             Mode::Pick => "↑↓ pick a line to edit · enter run · esc cancel",
             Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
             Mode::Help => "any key to close",
@@ -326,6 +344,7 @@ impl Palette {
         self.hint.set_visible(!self.hint.label().is_empty());
         self.entry.set_placeholder_text(match mode {
             Mode::Commands => Some("command"),
+            Mode::RecentDirs => Some("filter recent folders…"),
             Mode::Filter => Some("@person #tag keyword…"),
             _ => None,
         });
@@ -551,7 +570,7 @@ impl Palette {
             }
             let mut added = 0;
             for (path, tag) in candidates {
-                if added >= 4 {
+                if added >= 6 {
                     break;
                 }
                 if path.is_dir() && !seen.contains(&path) {
@@ -581,7 +600,44 @@ impl Palette {
         self.dir_note_labels.replace(note_labels);
         self.list.unselect_all();
         self.list_scroller.vadjustment().set_value(0.0);
+        self.summarize_dir_rows(to_summarize);
+    }
 
+    fn refresh_recent_dirs(self: &Rc<Self>) {
+        let query = self.entry.text().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let rows: Vec<DirRow> = self
+            .dir_recent
+            .borrow()
+            .iter()
+            .filter(|p| {
+                let text = cli::short_path(p).to_lowercase();
+                words.iter().all(|w| text.contains(w))
+            })
+            .map(|p| DirRow {
+                label: cli::short_path(p),
+                path: p.clone(),
+                kind: DirRowKind::QuickJump,
+                note: String::new(),
+            })
+            .collect();
+
+        self.list.remove_all();
+        let mut note_labels = Vec::with_capacity(rows.len());
+        let mut to_summarize = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let label = self.append_note_row(&row.label, &row.note);
+            to_summarize.push((i, row.path.clone(), String::new()));
+            note_labels.push(label);
+        }
+        self.dir_rows.replace(rows);
+        self.dir_note_labels.replace(note_labels);
+        self.list.select_row(self.list.row_at_index(0).as_ref());
+        self.list_scroller.vadjustment().set_value(0.0);
+        self.summarize_dir_rows(to_summarize);
+    }
+
+    fn summarize_dir_rows(self: &Rc<Self>, to_summarize: Vec<(usize, PathBuf, String)>) {
         // Count direct images & subfolders off the main thread so the popup never stutters.
         let generation = self.dir_generation.get() + 1;
         self.dir_generation.set(generation);
@@ -668,7 +724,7 @@ impl Palette {
 
     fn move_row(&self, delta: i32) {
         let count = match self.mode.get() {
-            Mode::Dir { .. } => self.dir_rows.borrow().len() as i32,
+            Mode::Dir { .. } | Mode::RecentDirs => self.dir_rows.borrow().len() as i32,
             Mode::Filter => self.filter_tokens.borrow().len() as i32,
             _ => self.filtered.borrow().len() as i32,
         };
@@ -727,6 +783,20 @@ impl Palette {
                 self.close();
                 if let Some(tx) = reply {
                     let _ = tx.try_send(Some(DirChoice { path: text, recursive }));
+                }
+            }
+            Mode::RecentDirs => {
+                let chosen = self
+                    .list
+                    .selected_row()
+                    .and_then(|r| self.dir_rows.borrow().get(r.index() as usize).map(|d| d.path.clone()));
+                let reply = self.dir_reply.take();
+                self.close();
+                if let (Some(path), Some(tx)) = (chosen, reply) {
+                    let _ = tx.try_send(Some(DirChoice {
+                        path: path.display().to_string(),
+                        recursive: shift,
+                    }));
                 }
             }
             Mode::Filter => {
@@ -805,10 +875,10 @@ impl Palette {
             return glib::Propagation::Stop;
         }
 
-        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
+        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::RecentDirs | Mode::Filter);
         match key {
             gdk::Key::Escape => self.close(),
-            gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. }) => {
+            gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. } | Mode::RecentDirs) => {
                 self.accept(true);
             }
             gdk::Key::Down if listing => self.move_row(1),
@@ -823,7 +893,7 @@ impl Palette {
                 self.dir_go_up();
             }
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => match mode {
-                Mode::Commands | Mode::Pick => {
+                Mode::Commands | Mode::Pick | Mode::RecentDirs => {
                     self.move_row(if key == gdk::Key::Tab { 1 } else { -1 })
                 }
                 Mode::Filter => {
