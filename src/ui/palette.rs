@@ -54,7 +54,7 @@ pub struct FilterSnapshot {
     pub facets: Vec<Facet>,
 }
 
-const FILTER_SYNTAX: &str = "space = AND · , or | = OR · - = NOT · @person · #tag · d:caption · faces:1";
+const FILTER_SYNTAX: &str = "space = AND · , or | = OR · - = NOT · @person · #tag · loc:place · d:caption · faces:1";
 
 pub struct Palette {
     pub root: gtk::Box,
@@ -422,6 +422,12 @@ impl Palette {
             (Some('@'), rest.trim_start_matches('"'))
         } else if let Some(rest) = active_lower.strip_prefix("t:").or_else(|| active_lower.strip_prefix("tag:")) {
             (Some('#'), rest.trim_start_matches('"'))
+        } else if let Some(rest) = active_lower
+            .strip_prefix("loc:")
+            .or_else(|| active_lower.strip_prefix("location:"))
+            .or_else(|| active_lower.strip_prefix("place:"))
+        {
+            (Some('L'), rest.trim_start_matches('"'))
         } else {
             (None, active_lower.trim_start_matches('"'))
         };

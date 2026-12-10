@@ -1,0 +1,309 @@
+//! Pure-Rust EXIF GPS reader (JPEG, WebP, TIFF) + offline reverse geocoding
+//! via `reverse_geocoder` (embedded GeoNames cities database, zero network).
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use reverse_geocoder::ReverseGeocoder;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoInfo {
+    pub lat: f64,
+    pub lon: f64,
+    pub location: String,
+}
+
+fn geocoder() -> &'static ReverseGeocoder {
+    static GEO: OnceLock<ReverseGeocoder> = OnceLock::new();
+    GEO.get_or_init(ReverseGeocoder::new)
+}
+
+/// Read EXIF GPS coordinates from `path` and offline reverse-geocode them to
+/// `"City, Region, Country"` (or `"City, Country"`). Returns `None` if the
+/// image has no valid GPS EXIF data.
+pub fn extract_location(path: &Path) -> Option<GeoInfo> {
+    let (lat, lon) = read_gps(path)?;
+    let location = reverse_geocode(lat, lon);
+    Some(GeoInfo { lat, lon, location })
+}
+
+pub fn reverse_geocode(lat: f64, lon: f64) -> String {
+    let res = geocoder().search((lat, lon));
+    let rec = res.record;
+    let city = rec.name.trim();
+    let region = rec.admin1.trim();
+    let country = country_name(rec.cc.trim());
+
+    let mut parts: Vec<&str> = Vec::new();
+    if !city.is_empty() {
+        parts.push(city);
+    }
+    if !region.is_empty() && !region.eq_ignore_ascii_case(city) && !region.chars().all(|c| c.is_ascii_digit()) {
+        parts.push(region);
+    }
+    if !country.is_empty() && !country.eq_ignore_ascii_case(city) {
+        parts.push(country);
+    }
+    parts.join(", ")
+}
+
+/// Extract `(latitude, longitude)` in decimal degrees from JPEG, WebP, or TIFF EXIF.
+pub fn read_gps(path: &Path) -> Option<(f64, f64)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut head = Vec::new();
+    File::open(path).ok()?.take(256 * 1024).read_to_end(&mut head).ok()?;
+
+    let tiff = match ext.as_str() {
+        "jpg" | "jpeg" => find_jpeg_exif(&head)?,
+        "webp" => find_webp_exif(&head)?,
+        "tif" | "tiff" => head.as_slice(),
+        _ => return None,
+    };
+    let (lat, lon) = parse_tiff_gps(tiff)?;
+    // Reject invalid coordinates and Null Island (0, 0) placeholders from broken cameras.
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || lat.abs() > 90.0
+        || lon.abs() > 180.0
+        || (lat.abs() < 1e-5 && lon.abs() < 1e-5)
+    {
+        return None;
+    }
+    Some((lat, lon))
+}
+
+fn find_jpeg_exif(data: &[u8]) -> Option<&[u8]> {
+    if data.get(..2) != Some(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 0xff {
+            break;
+        }
+        let marker = data[i + 1];
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if seg_len < 2 || i + 2 + seg_len > data.len() {
+            break;
+        }
+        if marker == 0xe1 && data.get(i + 4..i + 10) == Some(b"Exif\0\0") {
+            return Some(&data[i + 10..i + 2 + seg_len]);
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+fn find_webp_exif(data: &[u8]) -> Option<&[u8]> {
+    if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let mut i = 12;
+    while i + 8 <= data.len() {
+        let fourcc = &data[i..i + 4];
+        let size = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
+        let payload = data.get(i + 8..i + 8 + size)?;
+        if fourcc == b"EXIF" {
+            return Some(payload.strip_prefix(b"Exif\0\0").unwrap_or(payload));
+        }
+        i += 8 + size + (size & 1);
+    }
+    None
+}
+
+fn parse_tiff_gps(tiff: &[u8]) -> Option<(f64, f64)> {
+    let le = match tiff.get(..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let rational_at = |o: usize| -> Option<f64> {
+        let num = u32_at(o)? as f64;
+        let den = u32_at(o + 4)? as f64;
+        if den == 0.0 { None } else { Some(num / den) }
+    };
+
+    // Locate GPSInfoIFDPointer (tag 0x8825) in IFD0.
+    let ifd0 = u32_at(4)? as usize;
+    let count0 = u16_at(ifd0)? as usize;
+    let mut gps_ifd = None;
+    for n in 0..count0 {
+        let entry = ifd0 + 2 + n * 12;
+        if u16_at(entry) == Some(0x8825) {
+            gps_ifd = Some(u32_at(entry + 8)? as usize);
+            break;
+        }
+    }
+    let gps_ifd = gps_ifd?;
+    let count = u16_at(gps_ifd)? as usize;
+
+    let mut lat_ref: Option<u8> = None;
+    let mut lon_ref: Option<u8> = None;
+    let mut lat_dms: Option<(f64, f64, f64)> = None;
+    let mut lon_dms: Option<(f64, f64, f64)> = None;
+
+    for n in 0..count {
+        let entry = gps_ifd + 2 + n * 12;
+        let tag = u16_at(entry)?;
+        let typ = u16_at(entry + 2)?;
+        let cnt = u32_at(entry + 4)?;
+        match tag {
+            1 if typ == 2 && cnt >= 1 => lat_ref = tiff.get(entry + 8).copied(),
+            3 if typ == 2 && cnt >= 1 => lon_ref = tiff.get(entry + 8).copied(),
+            2 if typ == 5 && cnt == 3 => {
+                let off = u32_at(entry + 8)? as usize;
+                lat_dms = Some((rational_at(off)?, rational_at(off + 8)?, rational_at(off + 16)?));
+            }
+            4 if typ == 5 && cnt == 3 => {
+                let off = u32_at(entry + 8)? as usize;
+                lon_dms = Some((rational_at(off)?, rational_at(off + 8)?, rational_at(off + 16)?));
+            }
+            _ => {}
+        }
+    }
+
+    let (ld, lm, ls) = lat_dms?;
+    let (od, om, os) = lon_dms?;
+    let mut lat = ld + lm / 60.0 + ls / 3600.0;
+    let mut lon = od + om / 60.0 + os / 3600.0;
+    if matches!(lat_ref, Some(b'S' | b's')) {
+        lat = -lat;
+    }
+    if matches!(lon_ref, Some(b'W' | b'w')) {
+        lon = -lon;
+    }
+    Some((lat, lon))
+}
+
+fn country_name(code: &str) -> &str {
+    match code {
+        "AD" => "Andorra", "AE" => "United Arab Emirates", "AF" => "Afghanistan", "AG" => "Antigua and Barbuda",
+        "AL" => "Albania", "AM" => "Armenia", "AO" => "Angola", "AQ" => "Antarctica", "AR" => "Argentina",
+        "AT" => "Austria", "AU" => "Australia", "AW" => "Aruba", "AZ" => "Azerbaijan",
+        "BA" => "Bosnia and Herzegovina", "BB" => "Barbados", "BD" => "Bangladesh", "BE" => "Belgium",
+        "BF" => "Burkina Faso", "BG" => "Bulgaria", "BH" => "Bahrain", "BI" => "Burundi", "BJ" => "Benin",
+        "BM" => "Bermuda", "BN" => "Brunei", "BO" => "Bolivia", "BR" => "Brazil", "BS" => "Bahamas",
+        "BT" => "Bhutan", "BW" => "Botswana", "BY" => "Belarus", "BZ" => "Belize",
+        "CA" => "Canada", "CD" => "DR Congo", "CF" => "Central African Republic", "CG" => "Congo",
+        "CH" => "Switzerland", "CI" => "Ivory Coast", "CL" => "Chile", "CM" => "Cameroon", "CN" => "China",
+        "CO" => "Colombia", "CR" => "Costa Rica", "CU" => "Cuba", "CV" => "Cape Verde", "CY" => "Cyprus",
+        "CZ" => "Czechia", "DE" => "Germany", "DJ" => "Djibouti", "DK" => "Denmark", "DM" => "Dominica",
+        "DO" => "Dominican Republic", "DZ" => "Algeria", "EC" => "Ecuador", "EE" => "Estonia", "EG" => "Egypt",
+        "ER" => "Eritrea", "ES" => "Spain", "ET" => "Ethiopia", "FI" => "Finland", "FJ" => "Fiji",
+        "FO" => "Faroe Islands", "FR" => "France", "GA" => "Gabon", "GB" => "United Kingdom", "GD" => "Grenada",
+        "GE" => "Georgia", "GF" => "French Guiana", "GH" => "Ghana", "GI" => "Gibraltar", "GL" => "Greenland",
+        "GM" => "Gambia", "GN" => "Guinea", "GP" => "Guadeloupe", "GR" => "Greece", "GT" => "Guatemala",
+        "GU" => "Guam", "GW" => "Guinea-Bissau", "GY" => "Guyana", "HK" => "Hong Kong", "HN" => "Honduras",
+        "HR" => "Croatia", "HT" => "Haiti", "HU" => "Hungary", "ID" => "Indonesia", "IE" => "Ireland",
+        "IL" => "Israel", "IM" => "Isle of Man", "IN" => "India", "IQ" => "Iraq", "IR" => "Iran",
+        "IS" => "Iceland", "IT" => "Italy", "JE" => "Jersey", "JM" => "Jamaica", "JO" => "Jordan",
+        "JP" => "Japan", "KE" => "Kenya", "KG" => "Kyrgyzstan", "KH" => "Cambodia", "KI" => "Kiribati",
+        "KM" => "Comoros", "KN" => "Saint Kitts and Nevis", "KP" => "North Korea", "KR" => "South Korea",
+        "KW" => "Kuwait", "KY" => "Cayman Islands", "KZ" => "Kazakhstan", "LA" => "Laos", "LB" => "Lebanon",
+        "LC" => "Saint Lucia", "LI" => "Liechtenstein", "LK" => "Sri Lanka", "LR" => "Liberia", "LS" => "Lesotho",
+        "LT" => "Lithuania", "LU" => "Luxembourg", "LV" => "Latvia", "LY" => "Libya", "MA" => "Morocco",
+        "MC" => "Monaco", "MD" => "Moldova", "ME" => "Montenegro", "MG" => "Madagascar", "MK" => "North Macedonia",
+        "ML" => "Mali", "MM" => "Myanmar", "MN" => "Mongolia", "MO" => "Macao", "MQ" => "Martinique",
+        "MR" => "Mauritania", "MT" => "Malta", "MU" => "Mauritius", "MV" => "Maldives", "MW" => "Malawi",
+        "MX" => "Mexico", "MY" => "Malaysia", "MZ" => "Mozambique", "NA" => "Namibia", "NC" => "New Caledonia",
+        "NE" => "Niger", "NG" => "Nigeria", "NI" => "Nicaragua", "NL" => "Netherlands", "NO" => "Norway",
+        "NP" => "Nepal", "NZ" => "New Zealand", "OM" => "Oman", "PA" => "Panama", "PE" => "Peru",
+        "PF" => "French Polynesia", "PG" => "Papua New Guinea", "PH" => "Philippines", "PK" => "Pakistan",
+        "PL" => "Poland", "PR" => "Puerto Rico", "PS" => "Palestine", "PT" => "Portugal", "PY" => "Paraguay",
+        "QA" => "Qatar", "RE" => "Reunion", "RO" => "Romania", "RS" => "Serbia", "RU" => "Russia",
+        "RW" => "Rwanda", "SA" => "Saudi Arabia", "SB" => "Solomon Islands", "SC" => "Seychelles", "SD" => "Sudan",
+        "SE" => "Sweden", "SG" => "Singapore", "SI" => "Slovenia", "SK" => "Slovakia", "SL" => "Sierra Leone",
+        "SM" => "San Marino", "SN" => "Senegal", "SO" => "Somalia", "SR" => "Suriname", "SS" => "South Sudan",
+        "SV" => "El Salvador", "SY" => "Syria", "SZ" => "Eswatini", "TD" => "Chad", "TG" => "Togo",
+        "TH" => "Thailand", "TJ" => "Tajikistan", "TL" => "Timor-Leste", "TM" => "Turkmenistan", "TN" => "Tunisia",
+        "TO" => "Tonga", "TR" => "Turkey", "TT" => "Trinidad and Tobago", "TW" => "Taiwan", "TZ" => "Tanzania",
+        "UA" => "Ukraine", "UG" => "Uganda", "US" => "United States", "UY" => "Uruguay", "UZ" => "Uzbekistan",
+        "VA" => "Vatican City", "VE" => "Venezuela", "VI" => "US Virgin Islands", "VN" => "Vietnam",
+        "VU" => "Vanuatu", "WS" => "Samoa", "XK" => "Kosovo", "YE" => "Yemen", "YT" => "Mayotte",
+        "ZA" => "South Africa", "ZM" => "Zambia", "ZW" => "Zimbabwe",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_geocodes_known_city() {
+        // Munich Marienplatz
+        let loc = reverse_geocode(48.1374, 11.5755);
+        assert!(loc.contains("Germany"), "got: {loc}");
+        assert!(loc.contains("Munich") || loc.contains("München"), "got: {loc}");
+    }
+
+    #[test]
+    fn parses_synthetic_tiff_gps() {
+        // Build a minimal little-endian TIFF with IFD0 -> GPS IFD (48°8'15" N, 11°34'32" E)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
+        // IFD0: 1 entry (0x8825 -> GPS IFD at offset 26)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8825u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert_eq!(tiff.len(), 26);
+
+        // GPS IFD at 26: 4 entries -> ends at 26 + 2 + 4*12 + 4 = 80
+        let lat_off = 80u32;
+        let lon_off = 104u32;
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        // Tag 1: GPSLatitudeRef = 'N'
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"N\0\0\0");
+        // Tag 2: GPSLatitude = 3 rationals at 80
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&lat_off.to_le_bytes());
+        // Tag 3: GPSLongitudeRef = 'E'
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"E\0\0\0");
+        // Tag 4: GPSLongitude = 3 rationals at 104
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&lon_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 80);
+
+        // 48° 8' 15"
+        for (n, d) in [(48u32, 1u32), (8, 1), (15, 1), (11, 1), (34, 1), (32, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+        let (lat, lon) = parse_tiff_gps(&tiff).unwrap();
+        assert!((lat - (48.0 + 8.0 / 60.0 + 15.0 / 3600.0)).abs() < 1e-6);
+        assert!((lon - (11.0 + 34.0 / 60.0 + 32.0 / 3600.0)).abs() < 1e-6);
+    }
+}

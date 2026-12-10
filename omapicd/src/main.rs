@@ -1,6 +1,7 @@
 mod cluster;
 mod db;
 mod faces;
+mod geo;
 mod models;
 mod pipeline;
 mod siglip;
@@ -78,6 +79,8 @@ enum Cmd {
     },
     /// Show index statistics (image counts, stages, people, tags, rejections)
     Status,
+    /// Extract EXIF GPS coordinates & offline reverse-geocode locations for existing indexed images
+    BackfillLocation,
     /// Manage recognised people, face clusters, and false-positive rejections
     People {
         #[command(subcommand)]
@@ -193,12 +196,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 s.total_faces, s.named_people, s.unnamed_clusters
             );
             println!("  tags:       {} distinct", s.total_tags);
+            println!("  locations:  {} geotagged", s.geotagged);
             println!("  rejections: {}", s.rejections);
             println!(
                 "  models:     faces={} siglip={}",
                 if model_paths.has_faces() { "ready" } else { "missing" },
                 if model_paths.has_siglip() { "ready" } else { "missing" },
             );
+            Ok(())
+        }
+        Cmd::BackfillLocation => {
+            let mut db = Db::open(&db_path)?;
+            let (checked, found) = pipeline::backfill_locations(&mut db)?;
+            println!("Checked {checked} image(s): {found} geotagged with offline reverse-geocoded locations");
             Ok(())
         }
         Cmd::People { action } => {

@@ -46,6 +46,8 @@ pub enum Atom {
     Tag(String),
     /// `d:smiling`, `desc:smiling`, `caption:smiling`
     Caption(String),
+    /// `loc:munich`, `location:italy`, `place:bavaria`
+    Location(String),
     /// `file:IMG_`, `dir:alps`, `path:2026`
     Path(String),
     /// `faces:0`, `faces:1`, `faces:2+`, `faces:1-3`, `faces:<=2`, `faces:>=2`
@@ -103,6 +105,7 @@ fn eval_atom(atom: &Atom, path: &Path, meta: Option<&ImageMeta>) -> bool {
                 if m.people.iter().any(|p| p.contains(needle))
                     || m.tags.iter().any(|t| t.contains(needle))
                     || m.caption_lower.contains(needle)
+                    || m.location_lower.contains(needle)
                 {
                     return true;
                 }
@@ -112,6 +115,7 @@ fn eval_atom(atom: &Atom, path: &Path, meta: Option<&ImageMeta>) -> bool {
         Atom::Person(needle) => meta.is_some_and(|m| m.people.iter().any(|p| p.contains(needle))),
         Atom::Tag(needle) => meta.is_some_and(|m| m.tags.iter().any(|t| t.contains(needle))),
         Atom::Caption(needle) => meta.is_some_and(|m| m.caption_lower.contains(needle)),
+        Atom::Location(needle) => meta.is_some_and(|m| m.location_lower.contains(needle)),
         Atom::Path(needle) => path.to_string_lossy().to_lowercase().contains(needle),
         Atom::Faces(range) => meta.is_some_and(|m| range.matches(m.face_count)),
         Atom::Tagged(want) => meta.is_some() == *want,
@@ -204,6 +208,9 @@ fn tokenize(input: &str) -> Vec<Token> {
                                     | "d"
                                     | "desc"
                                     | "caption"
+                                    | "loc"
+                                    | "location"
+                                    | "place"
                                     | "file"
                                     | "dir"
                                     | "path"
@@ -409,6 +416,7 @@ fn word_to_atom(prefix: Option<char>, key: Option<&str>, value: &str, quoted: bo
         (_, Some("p" | "person" | "face")) => Some(Atom::Person(lower)),
         (_, Some("t" | "tag")) => Some(Atom::Tag(lower)),
         (_, Some("d" | "desc" | "caption")) => Some(Atom::Caption(lower)),
+        (_, Some("loc" | "location" | "place")) => Some(Atom::Location(lower)),
         (_, Some("file" | "dir" | "path")) => Some(Atom::Path(lower)),
         (_, Some("faces")) => parse_face_count(&lower).map(Atom::Faces),
         _ => {
@@ -465,12 +473,19 @@ pub fn active_token(input: &str) -> (usize, &str) {
     (start, &input[start..])
 }
 
-/// Format a facet token (`@person` or `#tag`), quoting if the name has spaces.
+/// Format a facet token (`@person`, `#tag`, or `loc:place`), quoting if the name has spaces.
 pub fn format_facet(sigil: char, name: &str) -> String {
-    if name.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | ',')) {
-        format!("{sigil}\"{name}\"")
+    let needs_quote = name.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | ','));
+    let prefix = match sigil {
+        'L' => "loc:",
+        '@' => "@",
+        '#' => "#",
+        _ => "",
+    };
+    if needs_quote {
+        format!("{prefix}\"{name}\"")
     } else {
-        format!("{sigil}{name}")
+        format!("{prefix}{name}")
     }
 }
 
@@ -504,6 +519,8 @@ mod tests {
             tags: tags.iter().map(|s| s.to_lowercase()).collect(),
             caption: caption.to_string(),
             caption_lower: caption.to_lowercase(),
+            location: "Munich, Bavaria, Germany".into(),
+            location_lower: "munich, bavaria, germany".into(),
             face_count: faces,
             faces: Vec::new(),
         }
@@ -550,6 +567,10 @@ mod tests {
         assert!(Query::parse(r#"#"golden hour""#).matches(p, Some(&m)));
         assert!(Query::parse("d:clouds").matches(p, Some(&m)));
         assert!(!Query::parse("d:beach").matches(p, Some(&m)));
+        assert!(Query::parse("loc:munich").matches(p, Some(&m)));
+        assert!(Query::parse("loc:germany").matches(p, Some(&m)));
+        assert!(!Query::parse("loc:italy").matches(p, Some(&m)));
+        assert!(Query::parse("bavaria").matches(p, Some(&m)));
         assert!(Query::parse("dir:alps").matches(p, Some(&m)));
         assert!(Query::parse("faces:2").matches(p, Some(&m)));
         assert!(Query::parse("faces:2+").matches(p, Some(&m)));

@@ -1029,23 +1029,44 @@ fn rotate_box(x: f64, y: f64, w: f64, h: f64, turns: u8) -> (f64, f64, f64, f64)
     }
 }
 
-/// Format `@people` (bold links), unnamed face count, and `#tags` (clickable links) as Pango markup.
+/// Format clickable `loc:` places, `@people` (bold links), unnamed face count, and `#tags`.
 fn format_meta_tags_markup(meta: &ImageMeta) -> String {
-    let mut chips: Vec<String> = Vec::new();
+    let mut sections: Vec<String> = Vec::new();
+    if !meta.location.is_empty() {
+        let loc_parts: Vec<String> = meta
+            .location
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|part| {
+                let token = query::format_facet('L', &part.to_lowercase());
+                let href = glib::markup_escape_text(&token);
+                let text = glib::markup_escape_text(part);
+                format!("<a href=\"{href}\">{text}</a>")
+            })
+            .collect();
+        if !loc_parts.is_empty() {
+            sections.push(loc_parts.join(", "));
+        }
+    }
+    let mut people_chips: Vec<String> = Vec::new();
     for person in &meta.people {
         let token = query::format_facet('@', person);
         let href = glib::markup_escape_text(&token);
         let text = glib::markup_escape_text(&format!("@{person}"));
-        chips.push(format!("<b><a href=\"{href}\">{text}</a></b>"));
+        people_chips.push(format!("<b><a href=\"{href}\">{text}</a></b>"));
     }
     if meta.face_count > meta.people.len() {
         let extra = meta.face_count - meta.people.len();
         let word = if extra == 1 { "face" } else { "faces" };
         if meta.people.is_empty() {
-            chips.push(format!("{extra} {word}"));
+            people_chips.push(format!("{extra} {word}"));
         } else {
-            chips.push(format!("+{extra} {word}"));
+            people_chips.push(format!("+{extra} {word}"));
         }
+    }
+    if !people_chips.is_empty() {
+        sections.push(people_chips.join("  "));
     }
     let mut tag_chips: Vec<String> = Vec::new();
     for tag in &meta.tags {
@@ -1054,12 +1075,10 @@ fn format_meta_tags_markup(meta: &ImageMeta) -> String {
         let text = glib::markup_escape_text(&format!("#{tag}"));
         tag_chips.push(format!("<a href=\"{href}\">{text}</a>"));
     }
-    match (chips.is_empty(), tag_chips.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => chips.join("  "),
-        (true, false) => tag_chips.join("  "),
-        (false, false) => format!("{}  ·  {}", chips.join("  "), tag_chips.join("  ")),
+    if !tag_chips.is_empty() {
+        sections.push(tag_chips.join("  "));
     }
+    sections.join("  ·  ")
 }
 
 /// Blocking: is the image stored sideways (EXIF), and its info line.

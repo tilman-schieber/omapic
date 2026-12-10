@@ -61,6 +61,10 @@ pub struct ImageMeta {
     pub caption: String,
     /// Lowercased caption for fast query matching.
     pub caption_lower: String,
+    /// Reverse-geocoded EXIF location (e.g. "Munich, Bavaria, Germany").
+    pub location: String,
+    /// Lowercased location for fast query matching.
+    pub location_lower: String,
     /// Total detected faces (including unnamed faces) above `MIN_CONFIDENCE`.
     pub face_count: usize,
     /// Detected face boxes (when stored with coordinates by `omapicd`).
@@ -140,26 +144,34 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
         return out;
     };
 
+    let has_loc = has_column(&conn, "images", "location");
     const CHUNK: usize = 400;
     for chunk in paths.chunks(CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT id, path, COALESCE(caption, '') FROM images WHERE path IN ({placeholders})");
+        let loc_expr = if has_loc { "COALESCE(location, '')" } else { "''" };
+        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr} FROM images WHERE path IN ({placeholders})");
         let Ok(mut stmt) = conn.prepare(&sql) else { return out };
         let path_strs: Vec<String> = chunk.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let Ok(rows) = stmt.query_map(params_from_iter(path_strs.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         }) else {
             return out;
         };
 
         let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
         for row in rows.flatten() {
-            let (id, path_str, caption) = row;
+            let (id, path_str, caption, location) = row;
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
+            let location_lower = location.to_lowercase();
             out.insert(
                 path.clone(),
-                ImageMeta { caption, caption_lower, ..ImageMeta::default() },
+                ImageMeta { caption, caption_lower, location, location_lower, ..ImageMeta::default() },
             );
             id_to_path.insert(id, path);
         }
@@ -282,17 +294,28 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
     let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
 
     {
-        let mut stmt = conn
-            .prepare("SELECT id, path, COALESCE(caption, '') FROM images")
-            .map_err(|e| format!("cannot read index: {e}"))?;
+        let loc_expr = if has_column(&conn, "images", "location") { "COALESCE(location, '')" } else { "''" };
+        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr} FROM images");
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("cannot read index: {e}"))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
             .map_err(|e| format!("cannot query index: {e}"))?;
         for row in rows.flatten() {
-            let (id, path_str, caption) = row;
+            let (id, path_str, caption, location) = row;
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
-            all.insert(path.clone(), ImageMeta { caption, caption_lower, ..ImageMeta::default() });
+            let location_lower = location.to_lowercase();
+            all.insert(
+                path.clone(),
+                ImageMeta { caption, caption_lower, location, location_lower, ..ImageMeta::default() },
+            );
             id_to_path.insert(id, path);
         }
     }
@@ -409,19 +432,38 @@ pub fn library_facets(db_path: &Path) -> Vec<Facet> {
             }
         }
     }
+    if has_column(&conn, "images", "location") {
+        let mut loc_counts: HashMap<String, usize> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT location FROM images WHERE location IS NOT NULL AND location != ''") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for loc in rows.flatten() {
+                    let mut seen_parts = std::collections::HashSet::new();
+                    for part in loc.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+                        if seen_parts.insert(part.clone()) {
+                            *loc_counts.entry(part).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (name, count) in loc_counts {
+            facets.push(Facet { sigil: 'L', name, count, from_selected: false });
+        }
+    }
     facets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.sigil.cmp(&b.sigil)).then_with(|| a.name.cmp(&b.name)));
     facets
 }
 
-/// Compute co-occurring `@person` and `#tag` facets over a set of images.
-/// If `prioritize` is given (e.g. from `=`, "more like selected image"), its
-/// people and tags float to the top.
+/// Compute co-occurring `@person`, `#tag`, and `loc:` facets over a set of images.
+/// If `prioritize` is given (e.g. from `t`, "more like selected image"), its
+/// people, tags, and locations float to the top.
 pub fn compute_facets<'a>(
     metas: impl IntoIterator<Item = Option<&'a ImageMeta>>,
     prioritize: Option<&ImageMeta>,
 ) -> Vec<Facet> {
     let mut people: HashMap<&'a str, usize> = HashMap::new();
     let mut tags: HashMap<&'a str, usize> = HashMap::new();
+    let mut locs: HashMap<String, usize> = HashMap::new();
     for meta in metas.into_iter().flatten() {
         for p in &meta.people {
             *people.entry(p.as_str()).or_insert(0) += 1;
@@ -429,8 +471,16 @@ pub fn compute_facets<'a>(
         for t in &meta.tags {
             *tags.entry(t.as_str()).or_insert(0) += 1;
         }
+        if !meta.location_lower.is_empty() {
+            let mut seen_parts = std::collections::HashSet::new();
+            for part in meta.location_lower.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if seen_parts.insert(part) {
+                    *locs.entry(part.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
     }
-    let mut out = Vec::with_capacity(people.len() + tags.len());
+    let mut out = Vec::with_capacity(people.len() + tags.len() + locs.len());
     for (name, count) in people {
         let from_selected = prioritize.is_some_and(|m| m.people.iter().any(|p| p == name));
         out.push(Facet { sigil: '@', name: name.to_string(), count, from_selected });
@@ -438,6 +488,10 @@ pub fn compute_facets<'a>(
     for (name, count) in tags {
         let from_selected = prioritize.is_some_and(|m| m.tags.iter().any(|t| t == name));
         out.push(Facet { sigil: '#', name: name.to_string(), count, from_selected });
+    }
+    for (name, count) in locs {
+        let from_selected = prioritize.is_some_and(|m| m.location_lower.contains(&name));
+        out.push(Facet { sigil: 'L', name, count, from_selected });
     }
     out.sort_by(|a, b| {
         b.from_selected

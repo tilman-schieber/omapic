@@ -276,7 +276,7 @@ selected image's tags and people floated to the top.
 | `( … )` | grouping | `(@alice \| @bob) -@charlie` |
 | `-` / `!` | NOT | `@alice -blurry` |
 | bare / `"phrase"` | people, tags, caption, or file path | `"golden hour" alps` |
-| `@name` · `#tag` · `d:text` | people · tags · AI description | `@alice #portrait d:smiling` |
+| `@name` · `#tag` · `loc:place` · `d:text` | people · tags · GPS location · AI description | `@alice #portrait loc:munich` |
 | `faces:N` | face count (`0`, `1`, `2+`, `1-3`, `<=2`) | `faces:1 #portrait` |
 | `tagged` / `untagged` | whether the image is in the index | `untagged` |
 
@@ -298,6 +298,9 @@ CREATE TABLE images (
     mtime      INTEGER,
     size       INTEGER,
     caption    TEXT,                   -- short AI description
+    lat        REAL,                   -- EXIF GPS latitude
+    lon        REAL,                   -- EXIF GPS longitude
+    location   TEXT,                   -- offline reverse-geocoded place ("City, Region, Country")
     indexed_at INTEGER
 );
 

@@ -58,6 +58,7 @@ pub struct DbStatus {
     pub named_people: usize,
     pub unnamed_clusters: usize,
     pub total_tags: usize,
+    pub geotagged: usize,
     pub rejections: usize,
 }
 
@@ -153,6 +154,9 @@ impl Db {
                      size        INTEGER,
                      quick_hash  TEXT,
                      caption     TEXT,
+                     lat         REAL,
+                     lon         REAL,
+                     location    TEXT,
                      stage       INTEGER NOT NULL DEFAULT 0,
                      indexed_at  INTEGER
                  );
@@ -212,6 +216,9 @@ impl Db {
         // Idempotent column upgrades in case a minimal DB was created earlier.
         let additions = [
             "ALTER TABLE images ADD COLUMN quick_hash TEXT",
+            "ALTER TABLE images ADD COLUMN lat REAL",
+            "ALTER TABLE images ADD COLUMN lon REAL",
+            "ALTER TABLE images ADD COLUMN location TEXT",
             "ALTER TABLE images ADD COLUMN stage INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE image_tags ADD COLUMN source TEXT NOT NULL DEFAULT 'siglip'",
             "ALTER TABLE people ADD COLUMN centroid BLOB",
@@ -256,7 +263,7 @@ impl Db {
             let hash = quick_hash(path);
             self.conn
                 .execute(
-                    "UPDATE images SET mtime = ?1, size = ?2, quick_hash = ?3, stage = 0 WHERE id = ?4",
+                    "UPDATE images SET mtime = ?1, size = ?2, quick_hash = ?3, location = NULL, stage = 0 WHERE id = ?4",
                     params![mtime, size, hash, id],
                 )
                 .map_err(|e| e.to_string())?;
@@ -400,6 +407,31 @@ impl Db {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Store EXIF GPS & reverse-geocoded location (or empty string if no GPS EXIF).
+    pub fn save_location(&self, image_id: i64, lat: Option<f64>, lon: Option<f64>, location: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE images SET lat = ?1, lon = ?2, location = ?3 WHERE id = ?4",
+                params![lat, lon, location, image_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Images whose EXIF GPS hasn't been checked yet (`location IS NULL`).
+    pub fn images_needing_location(&self) -> Result<Vec<(i64, PathBuf)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path FROM images WHERE location IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(rows)
     }
 
     /// Remove rows whose files no longer exist on disk.
@@ -557,6 +589,7 @@ impl Db {
             named_people: q("SELECT COUNT(*) FROM people WHERE ignored = 0 AND name NOT LIKE 'person_%'"),
             unnamed_clusters: q("SELECT COUNT(*) FROM people WHERE ignored = 0 AND name LIKE 'person_%'"),
             total_tags: q("SELECT COUNT(DISTINCT tag_id) FROM image_tags"),
+            geotagged: q("SELECT COUNT(*) FROM images WHERE location IS NOT NULL AND location != ''"),
             rejections: q("SELECT COUNT(*) FROM face_rejections") + q("SELECT COUNT(*) FROM tag_rejections"),
         })
     }

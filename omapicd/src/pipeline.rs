@@ -16,6 +16,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use crate::cluster;
 use crate::db::{Db, STAGE_FAST_DONE, STAGE_VLM_DONE, expand_tilde};
 use crate::faces::FacePipeline;
+use crate::geo;
 use crate::models::ModelPaths;
 use crate::siglip::SiglipTagger;
 use crate::vlm::VlmClient;
@@ -211,6 +212,11 @@ impl Engines {
             Some(st) => st.tag(&img)?,
             None => Vec::new(),
         };
+        if let Some(g) = geo::extract_location(path) {
+            let _ = db.save_location(image_id, Some(g.lat), Some(g.lon), &g.location);
+        } else {
+            let _ = db.save_location(image_id, None, None, "");
+        }
         db.save_stage1(image_id, &faces, &tags)?;
         Ok((faces.len(), tags.len()))
     }
@@ -257,7 +263,12 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
     }
 
     if need_s1.is_empty() && need_s2.is_empty() {
-        println!("Everything is already up to date.");
+        let (checked, found) = backfill_locations(db)?;
+        if checked > 0 {
+            println!("Backfilled EXIF locations: {found}/{checked} geotagged.");
+        } else {
+            println!("Everything is already up to date.");
+        }
         return Ok(());
     }
 
@@ -420,4 +431,34 @@ pub fn watch(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOptio
         }
     }
     Ok(())
+}
+
+/// Fast EXIF-only pass to populate `lat`, `lon`, and reverse-geocoded `location`
+/// for all indexed images that haven't been checked yet.
+pub fn backfill_locations(db: &mut Db) -> Result<(usize, usize), String> {
+    let pending = db.images_needing_location()?;
+    if pending.is_empty() {
+        return Ok((0, 0));
+    }
+    let total = pending.len();
+    let mut results = Vec::with_capacity(total);
+    let mut found = 0usize;
+    for (id, path) in pending {
+        if let Some(g) = geo::extract_location(&path) {
+            found += 1;
+            results.push((id, Some(g.lat), Some(g.lon), g.location));
+        } else {
+            results.push((id, None, None, String::new()));
+        }
+    }
+    let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    for (id, lat, lon, location) in results {
+        tx.execute(
+            "UPDATE images SET lat = ?1, lon = ?2, location = ?3 WHERE id = ?4",
+            rusqlite::params![lat, lon, location, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((total, found))
 }
