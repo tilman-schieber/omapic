@@ -59,7 +59,55 @@ struct ResponseMessage {
     content: String,
 }
 
-const PROMPT: &str = "\
+#[derive(Debug, Default, Clone)]
+pub struct VlmContext {
+    pub location: String,
+    pub date: String,
+    /// Named (non-`person_NN`) people recognized in this photo, left-to-right: `(display_name, "left"|"center"|"right")`.
+    pub people: Vec<(String, &'static str)>,
+}
+
+impl VlmContext {
+    fn build_prompt(&self) -> String {
+        let mut ctx_lines = Vec::new();
+        if !self.location.is_empty() {
+            ctx_lines.push(format!("- Location: {}", self.location));
+        }
+        if !self.date.is_empty() {
+            ctx_lines.push(format!("- Date taken: {}", self.date));
+        }
+        let has_people = !self.people.is_empty();
+        if has_people {
+            let formatted: Vec<String> = self
+                .people
+                .iter()
+                .map(|(name, pos)| format!("{name} ({pos})"))
+                .collect();
+            ctx_lines.push(format!("- Face-recognized people (left to right): {}", formatted.join(", ")));
+        }
+
+        if ctx_lines.is_empty() {
+            return BASE_PROMPT.to_string();
+        }
+        let people_rule = if has_people {
+            "You may refer to the recognized people by name naturally when clearly visible (never guess who is holding or doing something if ambiguous)."
+        } else {
+            "No names of people."
+        };
+        format!(
+            "Analyze this photograph for an image library search index.\n\
+             Known metadata context:\n{}\n\
+             Use the location/date context naturally when it helps identify landmarks, scenery, or setting \
+             (only name specific landmarks you actually recognize visually — never invent landmarks).\n\
+             Return JSON with:\n\
+             - \"caption\": one concise, factual sentence (max 22 words) describing the scene, subjects, setting, and mood. {people_rule}\n\
+             - \"tags\": 4 to 10 short lowercase keyword tags (1-2 words each, e.g. \"sunset\", \"mountain\", \"street food\", \"portrait\", \"golden hour\", \"cat\", \"blurry\"). No hashtags, no names of people.",
+            ctx_lines.join("\n")
+        )
+    }
+}
+
+const BASE_PROMPT: &str = "\
 Analyze this photograph for an image library search index.
 Return JSON with:
 - \"caption\": one concise, factual sentence (max 20 words) describing the scene, subjects, setting, and mood.
@@ -119,7 +167,7 @@ impl VlmClient {
         Ok(())
     }
 
-    pub fn describe(&self, img: &DynamicImage) -> Result<VlmResult, String> {
+    pub fn describe(&self, img: &DynamicImage, ctx: &VlmContext) -> Result<VlmResult, String> {
         let resized = if img.width().max(img.height()) > MAX_VLM_EDGE {
             img.thumbnail(MAX_VLM_EDGE, MAX_VLM_EDGE)
         } else {
@@ -144,12 +192,13 @@ impl VlmClient {
             "required": ["caption", "tags"]
         });
 
+        let prompt = ctx.build_prompt();
         let req = ChatRequest {
             model: &self.model,
             stream: false,
             think: false,
             format: schema,
-            messages: vec![ChatMessage { role: "user", content: PROMPT, images: vec![b64] }],
+            messages: vec![ChatMessage { role: "user", content: &prompt, images: vec![b64] }],
             options: ChatOptions { temperature: 0.2 },
         };
 

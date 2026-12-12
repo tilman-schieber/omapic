@@ -18,7 +18,7 @@ pub const MATCH_THRESHOLD: f32 = 0.46;
 /// Minimum cosine similarity between two unassigned faces to cluster them together.
 pub const CLUSTER_THRESHOLD: f32 = 0.56;
 /// Minimum faces required before creating a new `person_NN` cluster (prevents crowd spam).
-pub const MIN_CLUSTER_SIZE: usize = 2;
+pub const MIN_CLUSTER_SIZE: usize = 3;
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
@@ -555,6 +555,37 @@ pub fn mark_face_not_a_face_by_id(db: &mut Db, face_id: i64) -> Result<String, S
     }
     recompute_centroids(db)?;
     Ok("marked detection as not-a-face".into())
+}
+
+/// Unassign and remove unnamed `person_NN` clusters that appear in fewer than
+/// `min_photos` distinct images. Named people, ignored clusters, and locked faces
+/// are never touched, and underlying face embeddings stay intact for future clustering.
+pub fn prune_small_clusters(db: &mut Db, min_photos: usize) -> Result<usize, String> {
+    let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    let small: Vec<i64> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT p.id \
+                 FROM people p \
+                 LEFT JOIN image_faces f ON f.person_id = p.id AND f.not_a_face = 0 \
+                 WHERE p.ignored = 0 AND p.name LIKE 'person_%' \
+                 GROUP BY p.id \
+                 HAVING COUNT(DISTINCT f.image_id) < ?1 \
+                    AND COALESCE(SUM(CASE WHEN f.locked = 1 THEN 1 ELSE 0 END), 0) = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([min_photos as i64], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect()
+    };
+    for &pid in &small {
+        tx.execute("UPDATE image_faces SET person_id = NULL WHERE person_id = ?1 AND locked = 0", [pid])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM people WHERE id = ?1", [pid]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(small.len())
 }
 
 #[cfg(test)]

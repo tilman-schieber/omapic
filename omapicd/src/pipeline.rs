@@ -25,6 +25,7 @@ const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "tif", "tiff"
 
 pub struct RunOptions {
     pub fast_only: bool,
+    pub retag_vlm: bool,
     pub use_cuda: bool,
     pub prune: bool,
     pub ollama_url: Option<String>,
@@ -234,7 +235,8 @@ impl Engines {
     fn run_stage2(&self, db: &mut Db, image_id: i64, path: &Path) -> Result<bool, String> {
         let Some(vlm) = &self.vlm else { return Ok(false) };
         let img = load_upright(path)?;
-        let res = vlm.describe(&img)?;
+        let ctx = db.load_vlm_context(image_id, path);
+        let res = vlm.describe(&img, &ctx)?;
         let tags: Vec<(String, f32)> = res.tags.into_iter().map(|t| (t, 0.90)).collect();
         db.save_stage2(image_id, &res.caption, &tags)?;
         Ok(true)
@@ -264,7 +266,7 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
                 if stage < STAGE_FAST_DONE {
                     need_s1.push((id, path.clone()));
                 }
-                if !opts.fast_only && stage < STAGE_VLM_DONE {
+                if !opts.fast_only && (opts.retag_vlm || stage < STAGE_VLM_DONE) {
                     need_s2.push((id, path.clone()));
                 }
             }

@@ -609,6 +609,89 @@ impl Db {
             .collect();
         Ok(rows)
     }
+
+    /// Build context metadata (`location`, `date`, and named recognized people) for Stage 2 VLM.
+    pub fn load_vlm_context(&self, image_id: i64, path: &Path) -> crate::vlm::VlmContext {
+        let location: String = self
+            .conn
+            .query_row("SELECT COALESCE(location, '') FROM images WHERE id = ?1", [image_id], |r| r.get(0))
+            .unwrap_or_default();
+
+        // Only pass named people when the scene isn't a dense crowd (<= 5 detected faces).
+        let total_faces: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM image_faces WHERE image_id = ?1 AND not_a_face = 0",
+                [image_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut people = Vec::new();
+        if total_faces > 0 && total_faces <= 5 {
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT p.name, COALESCE(f.x, 0.5) + COALESCE(f.w, 0.0) * 0.5 AS cx \
+                 FROM image_faces f \
+                 JOIN people p ON p.id = f.person_id \
+                 WHERE f.image_id = ?1 \
+                   AND f.not_a_face = 0 \
+                   AND p.ignored = 0 \
+                   AND p.name NOT LIKE 'person_%' \
+                 ORDER BY cx ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([image_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
+                    let mut seen = HashSet::new();
+                    for (raw_name, cx) in rows.flatten() {
+                        if seen.insert(raw_name.clone()) {
+                            let pos = if cx < 0.35 {
+                                "left"
+                            } else if cx > 0.65 {
+                                "right"
+                            } else {
+                                "center"
+                            };
+                            people.push((format_display_person(&raw_name), pos));
+                        }
+                    }
+                }
+            }
+        }
+
+        let date = date_from_path(path).unwrap_or_default();
+        crate::vlm::VlmContext { location, date, people }
+    }
+}
+
+/// Format stored person slug (`alex_wadouh` -> `Alex Wadouh`, `jonas` -> `Jonas`).
+fn format_display_person(slug: &str) -> String {
+    slug.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extract `YYYY-MM-DD` from a `YYYYMMDD_...` filename prefix when available.
+fn date_from_path(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let b = name.as_bytes();
+    if b.len() >= 8 && b[..8].iter().all(|c| c.is_ascii_digit()) {
+        let y = &name[0..4];
+        let m = &name[4..6];
+        let d = &name[6..8];
+        if (1970..=2100).contains(&y.parse::<u32>().ok()?)
+            && (1..=12).contains(&m.parse::<u32>().ok()?)
+            && (1..=31).contains(&d.parse::<u32>().ok()?)
+        {
+            return Some(format!("{y}-{m}-{d}"));
+        }
+    }
+    None
 }
 
 pub fn normalize_person(name: &str) -> String {

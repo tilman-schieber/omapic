@@ -46,6 +46,9 @@ enum Cmd {
         /// Stage 1 only (faces + SigLIP tags), skip Ollama VLM captioning
         #[arg(long)]
         fast: bool,
+        /// Re-run Stage 2 Ollama VLM captioning & tags even on already-captioned images
+        #[arg(long)]
+        retag_vlm: bool,
         /// Force CPU execution for ONNX Runtime (disable CUDA)
         #[arg(long)]
         cpu: bool,
@@ -141,6 +144,12 @@ enum PeopleCmd {
         #[arg(long)]
         full: bool,
     },
+    /// Remove unnamed `person_NN` clusters with fewer than `--min-photos` photos
+    Prune {
+        /// Minimum distinct photos required to keep an unnamed cluster
+        #[arg(long, default_value_t = 3)]
+        min_photos: usize,
+    },
     /// Assign and lock a single face detection by ID to a person
     AssignFace { face_id: i64, to: String },
     /// Permanently reject a single face detection by ID from its current person
@@ -176,14 +185,14 @@ fn run(cli: Cli) -> Result<(), String> {
 
     match cli.command {
         Cmd::Models { action: ModelsCmd::Pull } => models::pull_all(&model_paths),
-        Cmd::Scan { dirs, fast, cpu, prune, model, ollama_url } => {
+        Cmd::Scan { dirs, fast, retag_vlm, cpu, prune, model, ollama_url } => {
             let mut db = Db::open(&db_path)?;
-            let opts = RunOptions { fast_only: fast, use_cuda: !cpu, prune, ollama_url, vlm_model: model };
+            let opts = RunOptions { fast_only: fast, retag_vlm, use_cuda: !cpu, prune, ollama_url, vlm_model: model };
             pipeline::scan(&mut db, &model_paths, &dirs, &opts)
         }
         Cmd::Watch { dirs, fast, cpu, model, ollama_url } => {
             let mut db = Db::open(&db_path)?;
-            let opts = RunOptions { fast_only: fast, use_cuda: !cpu, prune: false, ollama_url, vlm_model: model };
+            let opts = RunOptions { fast_only: fast, retag_vlm: false, use_cuda: !cpu, prune: false, ollama_url, vlm_model: model };
             pipeline::watch(&mut db, &model_paths, &dirs, &opts)
         }
         Cmd::Status => {
@@ -255,6 +264,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 PeopleCmd::Recluster { full } => {
                     let (matched, clusters) = cluster::recluster(&mut db, full)?;
                     println!("recluster complete: {matched} matched, {clusters} new clusters");
+                    Ok(())
+                }
+                PeopleCmd::Prune { min_photos } => {
+                    let removed = cluster::prune_small_clusters(&mut db, min_photos)?;
+                    println!("pruned {removed} unnamed cluster(s) with fewer than {min_photos} photo(s)");
                     Ok(())
                 }
                 PeopleCmd::AssignFace { face_id, to } => {
