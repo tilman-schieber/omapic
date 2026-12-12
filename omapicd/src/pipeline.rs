@@ -158,8 +158,10 @@ struct Engines {
 }
 
 impl Engines {
-    fn load(models: &ModelPaths, opts: &RunOptions) -> Result<Self, String> {
-        let faces = if models.has_faces() {
+    fn load(models: &ModelPaths, opts: &RunOptions, load_stage1: bool) -> Result<Self, String> {
+        let faces = if !load_stage1 {
+            None
+        } else if models.has_faces() {
             eprintln!("Loading SCRFD + ArcFace ONNX models…");
             Some(FacePipeline::load(&models.face_det, &models.face_rec, opts.use_cuda)?)
         } else {
@@ -167,7 +169,9 @@ impl Engines {
             None
         };
 
-        let siglip = if models.has_siglip() {
+        let siglip = if !load_stage1 {
+            None
+        } else if models.has_siglip() {
             eprintln!("Loading SigLIP 2 ONNX tagger…");
             Some(SiglipTagger::load(models, opts.use_cuda)?)
         } else {
@@ -200,6 +204,12 @@ impl Engines {
             return Err("no AI models available; run `omapicd models pull` or pull an Ollama vision model".into());
         }
         Ok(Engines { faces, siglip, vlm })
+    }
+
+    /// Free Stage 1 ONNX Runtime sessions before Stage 2 VLM runs so RAM stays low.
+    fn release_stage1(&mut self) {
+        self.faces = None;
+        self.siglip = None;
     }
 
     fn run_stage1(&mut self, db: &mut Db, image_id: i64, path: &Path) -> Result<(usize, usize), String> {
@@ -272,7 +282,7 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
         return Ok(());
     }
 
-    let mut engines = Engines::load(models, opts)?;
+    let mut engines = Engines::load(models, opts, !need_s1.is_empty())?;
 
     // Stage 1: fast ONNX pass
     if !need_s1.is_empty() {
@@ -302,6 +312,9 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
         );
     }
 
+    // Release Stage 1 ONNX models before Stage 2 VLM captioning to keep memory footprint tiny.
+    engines.release_stage1();
+
     // Stage 2: VLM captions & open-ended tags
     if engines.vlm.is_some() && !need_s2.is_empty() {
         let t0 = Instant::now();
@@ -327,7 +340,7 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
 /// Daemon mode: initial scan, then watch `dirs` with inotify and process new files + Stage 2 backlog.
 pub fn watch(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOptions) -> Result<(), String> {
     let abs_dirs: Vec<PathBuf> = dirs.iter().map(|d| expand_tilde(d)).collect();
-    let mut engines = Engines::load(models, opts)?;
+    let mut engines = Engines::load(models, opts, true)?;
 
     // Register existing files on startup (fast Stage 1 catch-up first).
     let files = collect_images(&abs_dirs);
