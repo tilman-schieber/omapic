@@ -2,11 +2,13 @@
 //! and a blocking `decode` that previews run through `gio::spawn_blocking`.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use gtk::gdk;
+use gtk::gdk::prelude::TextureExt;
 use gtk::gdk_pixbuf::{Pixbuf, PixbufRotation};
 
 use crate::model::ImageId;
@@ -73,6 +75,53 @@ fn decode_jpeg(path: &Path, max: i32, quarters: u8) -> Option<gdk::Texture> {
     let exif = crate::exif::Exif::find(&data[..data.len().min(128 * 1024)]);
     let orientation = exif.and_then(|e| e.orientation()).map_or(1, |(_, _, value)| value);
     Some(quick::fit(texture, crate::exif::turned(orientation, quarters), max))
+}
+
+/// Encode a `gdk::Texture` to JPEG bytes via libjpeg-turbo.
+pub fn encode_jpeg(texture: &gdk::Texture, quality: i32) -> Result<Vec<u8>, String> {
+    let width = texture.width() as usize;
+    let height = texture.height() as usize;
+    if width == 0 || height == 0 {
+        return Err("empty image".into());
+    }
+    let mut dl = gdk::TextureDownloader::new(texture);
+    dl.set_format(gdk::MemoryFormat::R8g8b8);
+    let (bytes, stride) = dl.download_bytes();
+    let mut comp = turbojpeg::Compressor::new().map_err(|e| format!("jpeg encoder: {e}"))?;
+    comp.set_quality(quality).map_err(|e| format!("jpeg quality: {e}"))?;
+    comp.set_subsamp(turbojpeg::Subsamp::Sub2x2).map_err(|e| format!("jpeg subsamp: {e}"))?;
+    let img = turbojpeg::Image {
+        pixels: bytes.as_ref(),
+        width,
+        pitch: stride,
+        height,
+        format: turbojpeg::PixelFormat::RGB,
+    };
+    comp.compress_to_vec(img).map_err(|e| format!("jpeg encode: {e}"))
+}
+
+/// Decode `src` at `max_edge` (with EXIF + pending `quarters` rotation),
+/// encode as JPEG (`quality`), and write to `dst` without ever overwriting.
+pub fn export_jpeg(src: &Path, dst: &Path, max_edge: i32, quarters: u8, quality: i32) -> Result<u64, String> {
+    let texture = decode(src, max_edge, quarters)
+        .ok_or_else(|| format!("cannot decode {}", crate::cli::file_name(src)))?;
+    let jpeg = encode_jpeg(&texture, quality)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("{}: {e}", dst.display()))?;
+    if let Err(e) = out.write_all(&jpeg) {
+        drop(out);
+        let _ = std::fs::remove_file(dst);
+        return Err(format!("{}: {e}", dst.display()));
+    }
+    if let Ok(meta) = std::fs::metadata(src) {
+        if let Ok(mtime) = meta.modified() {
+            let _ = out.set_modified(mtime);
+        }
+    }
+    Ok(jpeg.len() as u64)
 }
 
 /// Cheap sources first for everything on screen, real decodes after that.

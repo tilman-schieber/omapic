@@ -36,6 +36,8 @@ enum Command {
     RenamePerson,
     NotAFace,
     RejectTag,
+    CopyImageSized,
+    ExportJpeg,
     OpenFolder,
     Unbin,
     Help,
@@ -53,6 +55,8 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Symlink workspace into folder…", Command::Transfer(Op::Symlink)),
     ("Hard-link workspace into folder…", Command::Transfer(Op::Hardlink)),
     ("Rename files in workspace according to current order…", Command::Rename),
+    ("Export workspace as resized JPEGs…", Command::ExportJpeg),
+    ("Copy image to clipboard (choose size)…", Command::CopyImageSized),
     ("Create contact sheet…", Command::ContactSheet),
     ("Save rotations to files…", Command::SaveRotations),
     ("Run shell command on workspace…", Command::Shell),
@@ -242,6 +246,8 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::RenamePerson => rename_person(&app).await,
         Command::NotAFace => not_a_face(&app).await,
         Command::RejectTag => reject_tag(&app).await,
+        Command::CopyImageSized => copy_image_sized(&app).await,
+        Command::ExportJpeg => export_jpeg(&app).await,
         Command::OpenFolder => open_folder(&app),
         Command::Unbin => {
             app.assign(None);
@@ -281,6 +287,151 @@ type Outcome = Result<Option<String>, String>;
 fn default_dir(files: &[(usize, PathBuf)]) -> String {
     let dir = files.first().and_then(|(_, p)| p.parent()).unwrap_or(Path::new("/"));
     format!("{}/", dir.display().to_string().trim_end_matches('/'))
+}
+
+fn default_export_dir(app: &Rc<App>, files: &[(usize, PathBuf)]) -> String {
+    if app.source().is_library_backed() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let downloads = home.join("Downloads");
+            if downloads.is_dir() {
+                return format!("{}/", downloads.display().to_string().trim_end_matches('/'));
+            }
+        }
+    }
+    default_dir(files)
+}
+
+fn size_presets() -> Vec<(String, String)> {
+    vec![
+        ("1200".into(), "small · ~150 KB".into()),
+        ("1600".into(), "web / chat · ~250 KB (default)".into()),
+        ("2048".into(), "large · ~400 KB".into()),
+        ("full".into(), "original resolution".into()),
+    ]
+}
+
+fn parse_max_edge(raw: &str, default_px: i32) -> Result<i32, String> {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return Ok(default_px);
+    }
+    if matches!(trimmed.as_str(), "full" | "orig" | "original" | "0") {
+        return Ok(i32::MAX);
+    }
+    let digits = trimmed.trim_end_matches("px").trim();
+    digits
+        .parse::<i32>()
+        .ok()
+        .filter(|&n| (64..=16384).contains(&n))
+        .ok_or_else(|| "max edge: 64–16384 px, or 'full'".into())
+}
+
+async fn copy_image_sized(app: &Rc<App>) -> Outcome {
+    if app.session.borrow().selected().is_none() {
+        return Err("no image selected".into());
+    }
+    let title = format!(
+        "Copy {} to clipboard — max edge in px",
+        app.selected_name().unwrap_or_else(|| "image".into())
+    );
+    let detail = "Ctrl+C copies at 1600px (~250 KB) · blank = 1600";
+    let Some(answer) = app.palette.ask_choice(&title, detail, size_presets()).await else {
+        return Ok(None);
+    };
+    let max_edge = parse_max_edge(&answer, super::CLIPBOARD_MAX_EDGE)?;
+    app.copy_image_resized(max_edge);
+    Ok(None)
+}
+
+async fn export_jpeg(app: &Rc<App>) -> Outcome {
+    let files = app.visible_files();
+    if files.is_empty() {
+        return Err(format!("{} is empty", app.view_name()));
+    }
+    let title = format!("Export {} ({} images) as resized JPEGs — folder", app.view_name(), files.len());
+    let initial = default_export_dir(app, &files);
+    let Some(choice) = app.palette.ask_dir(&title, &initial, app.recent_dirs(), false).await else {
+        return Ok(None);
+    };
+    let answer = choice.path;
+    if answer.trim().is_empty() {
+        return Ok(None);
+    }
+    let dest = fsops::expand(&answer);
+    if dest.exists() && !dest.is_dir() {
+        return Err(format!("not a folder: {}", dest.display()));
+    }
+
+    let size_title = format!("Export {} ({} images) — max edge in px", app.view_name(), files.len());
+    let detail = "JPEG quality 88 · EXIF & pending rotations applied · blank = 1600";
+    let Some(size_answer) = app.palette.ask_choice(&size_title, detail, size_presets()).await else {
+        return Ok(None);
+    };
+    let max_edge = parse_max_edge(&size_answer, super::CLIPBOARD_MAX_EDGE)?;
+
+    let mut prefix = false;
+    if app.session.borrow().manual_sort() {
+        let question = "Keep the manual order with numeric prefixes (001_name.jpg)?";
+        let Some(answer) = app.palette.ask_yes_no(question, true).await else { return Ok(None) };
+        prefix = answer;
+    }
+
+    let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+    let plan = fsops::plan_export_jpeg(&paths, &dest, prefix)?;
+    let size_label = if max_edge == i32::MAX {
+        "full size".to_string()
+    } else {
+        format!("max {max_edge}px")
+    };
+    let created = if dest.is_dir() { "" } else { " (will be created)" };
+    let question = format!(
+        "Export {} JPEGs ({size_label}) to {}{created}?",
+        paths.len(),
+        dest.display()
+    );
+    if app.palette.confirm(&question, &preview(&plan), false).await != Some(true) {
+        return Ok(None);
+    }
+
+    let jobs: Vec<(PathBuf, PathBuf, u8)> = {
+        let session = app.session.borrow();
+        plan.steps
+            .into_iter()
+            .zip(files.iter())
+            .map(|(step, &(id, _))| (step.src, step.dst, session.image(id).rotation))
+            .collect()
+    };
+    let total = jobs.len();
+    let dest_clone = dest.clone();
+    app.say(&format!("exporting {total} JPEGs…"), false);
+    let (done, bytes, error) = gio::spawn_blocking(move || {
+        if let Err(e) = std::fs::create_dir_all(&dest_clone) {
+            return (0usize, 0u64, Some(format!("{}: {e}", dest_clone.display())));
+        }
+        let mut done = 0usize;
+        let mut bytes = 0u64;
+        for (src, dst, turns) in jobs {
+            match crate::thumbs::export_jpeg(&src, &dst, max_edge, turns, super::EXPORT_JPEG_QUALITY) {
+                Ok(n) => {
+                    done += 1;
+                    bytes += n;
+                }
+                Err(e) => return (done, bytes, Some(e)),
+            }
+        }
+        (done, bytes, None)
+    })
+    .await
+    .map_err(|_| "JPEG export crashed".to_string())?;
+
+    let size_str = super::format_bytes(bytes);
+    match error {
+        Some(err) => Err(format!("exported {done} of {total} ({size_str}), then stopped: {err}")),
+        None => Ok(Some(format!(
+            "exported {done} JPEGs ({size_str}) → {}",
+            crate::cli::short_path(&dest)
+        ))),
+    }
 }
 
 async fn transfer(app: &Rc<App>, op: Op) -> Outcome {

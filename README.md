@@ -14,8 +14,12 @@ GTK4, themed live from your Omarchy `colors.toml`.
 ## The core loop
 
 ```
-open folder → cull & compare → throw keepers into bins 1–9 → filter or arrange → run one command (:)
+library (Ctrl+L) or folder (Ctrl+O) → cull into bins 1–9 → filter or arrange → run one command (:)
 ```
+
+The bottom status bar always reads left-to-right as **`Source › View › Filter`**
+(e.g. `library › all 44090 › filter: @alice loc:rio · 142`,
+`cluster: @person_42 › 9:4`, or `~/Pictures/2026-04 › 1:18`).
 
 `omapic` is **not** a database-locked DAM. Bins, marks, rotations, and custom
 ordering live in memory and vanish when you quit. Disk files are only touched
@@ -28,32 +32,38 @@ Three ideas carry everything:
   a range, `u`/`U` to undo/redo.
 - **Views (`Alt+1`…`0`, `Alt+M`, `Alt+U`, `Esc`)** — isolate one bin, your
   marks, or what is still undecided. Reorder any view by hand (`H`/`L` or drag).
-- **Commands (`:` / `!`)** — move, copy, link, rename in manual order, make a
-  contact sheet, save lossless JPEG EXIF rotations, trash rejects, or run a shell
-  command on exactly what is currently shown.
+- **Commands (`:` / `!`)** — move, copy, link, rename in manual order, export
+  resized JPEGs, make a contact sheet, save lossless JPEG EXIF rotations, trash
+  rejects, or run a shell command on exactly what is currently shown.
 
 ## Everyday workflows
 
 - **Pick the sharpest frame**: `Enter`/`Space` enlarges, `c` pins frame A for
   2-up A/B compare (`C` re-pins), and `z` zooms to 100% with synchronized pan
   and preserved zoom position across frames.
-- **Jump between folders**: `Ctrl+O` opens the directory navigator with live
-  image counts and recent folders (`Shift+Enter` for subfolders), `[` / `]`
-  step to sibling folders, and `Ctrl+Shift+O` (or drag-and-drop) adds images
-  into the active view.
+- **Library-first, folders one key away**: launching `omapic` with no folder
+  opens your entire indexed **`library`** newest-first (engineered for 30k–50k+
+  photos; `omapic -l` or `Ctrl+L` jumps back to it anytime). `Ctrl+O` opens the
+  directory navigator with live image counts and recent folders (`Shift+Enter`
+  for subfolders), `[` / `]` step across sibling folders, and `Ctrl+Shift+O`
+  (or drag-and-drop) adds images into the active view.
 - **Filter & search fast**: `/` (`Ctrl+F`) filters live with boolean logic and
   co-occurring facet autocomplete (`Tab` AND, `Shift+Tab` OR):
   `@person #tag loc:rio d:"golden hour" faces:1 -blurry`. Press `t` to seed the
-  filter from the selected photo, or `Ctrl+Shift+F` to search the entire indexed
-  library.
+  filter from the selected photo, click any tag/person/location chip under the
+  preview, or use `Ctrl+Shift+F` to open a standalone library search session.
 - **Name people & fix face mistakes**: press `p` to rapidly name unnamed face
-  clusters from 4 tight face crops (`Enter` names/merges & advances, `Ctrl+I`
-  ignores strangers, `Ctrl+O` opens all photos of that cluster). Press `b` on
-  any photo to toggle face boxes and click any box to reassign, reject, or mark
-  not-a-face.
-- **Shell & pipelines**: `!` runs templated commands (`{}`, `{.}`, `{+}`) with
-  history and ImageMagick presets; `y`/`Y` copy selected or shown paths;
-  `omapic --print DIR | xargs -d '\n' ...` feeds any view straight into a pipe.
+  clusters from 4 tight face crops — closest ArcFace matches surface right in
+  the header (`Tab` + `Enter` merges, empty `Enter` skips, `Ctrl+I` ignores
+  strangers, `Ctrl+O` opens a `cluster: @person_XX` session to clean false
+  positives before merging). Press `b` on any photo to toggle face boxes and
+  click any box to reassign, reject (`Ctrl+X`), or mark not-a-face (`Ctrl+D`).
+- **Share, shell & pipelines**: `Ctrl+C` copies a web-sized `1600px` image
+  (~250 KB) to the clipboard (`:` → *Copy image to clipboard (choose size)…* or
+  *Export workspace as resized JPEGs…* for custom sizes and batch export);
+  `y`/`Y` copy selected or shown paths; `!` runs templated shell commands
+  (`{}`, `{.}`, `{+}`); `omapic --print DIR | xargs -d '\n' ...` feeds any view
+  straight into a pipe.
 
 ## Background AI indexing (`omapicd`)
 

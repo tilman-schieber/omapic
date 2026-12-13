@@ -21,8 +21,8 @@ enum Mode {
     Confirm { default: bool },
     /// Interactive directory browser with live filtering and subfolder summaries.
     Dir { allow_recursive: bool },
-    /// A prompt with a list of lines to pick from: history and suggestions.
-    Pick,
+    /// A prompt with a list of lines to pick from: history, suggestions, or presets.
+    Pick { immediate: bool },
     /// Live boolean filter with co-occurring `@person` / `#tag` facet completion.
     Filter,
     Help,
@@ -107,13 +107,14 @@ impl Palette {
         let title = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["palette-title"]).build();
         let entry = gtk::Entry::builder().has_frame(false).css_classes(["palette-entry"]).build();
         let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::Browse)
+            .selection_mode(gtk::SelectionMode::Single)
             .css_classes(["palette-list"])
             .build();
         let list_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .max_content_height(360)
             .propagate_natural_height(true)
+            .focusable(false)
             .child(&list)
             .build();
         let help = gtk::Box::builder()
@@ -174,7 +175,7 @@ impl Palette {
         palette.entry.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
                 match p.mode.get() {
-                    Mode::Commands | Mode::Pick => p.refilter(),
+                    Mode::Commands | Mode::Pick { .. } => p.refilter(),
                     Mode::Dir { .. } => p.refresh_dirs(),
                     Mode::Filter => p.schedule_refresh_filter(),
                     _ => {}
@@ -280,10 +281,26 @@ impl Palette {
     /// Ask for a line, offering `offers` (text, note) underneath: typing
     /// narrows them down, picking one puts it into the entry for editing.
     pub async fn ask_with_offers(&self, title: &str, detail: &str, offers: Vec<(String, String)>) -> Option<String> {
+        self.ask_pick(title, detail, offers, false).await
+    }
+
+    /// Ask for a value with selectable presets (`offers`): picking a row with
+    /// Enter or click submits immediately, or type any custom value and press Enter.
+    pub async fn ask_choice(&self, title: &str, detail: &str, offers: Vec<(String, String)>) -> Option<String> {
+        self.ask_pick(title, detail, offers, true).await
+    }
+
+    async fn ask_pick(
+        &self,
+        title: &str,
+        detail: &str,
+        offers: Vec<(String, String)>,
+        immediate: bool,
+    ) -> Option<String> {
         let (tx, rx) = async_channel::bounded(1);
         self.reply.replace(Some(tx));
         self.offers.replace(offers);
-        self.show(Mode::Pick, title, "");
+        self.show(Mode::Pick { immediate }, title, "");
         self.detail.set_label(detail);
         self.detail.set_visible(!detail.is_empty());
         self.refilter();
@@ -313,7 +330,7 @@ impl Palette {
         self.title.set_label(title);
         self.title.set_visible(!title.is_empty());
         let has_entry = !matches!(mode, Mode::Help | Mode::Confirm { .. });
-        let has_list = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
+        let has_list = matches!(mode, Mode::Commands | Mode::Pick { .. } | Mode::Dir { .. } | Mode::Filter);
         self.entry.set_visible(has_entry);
         self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
@@ -330,7 +347,8 @@ impl Palette {
             Mode::Dir { allow_recursive: false } => {
                 "↑↓ browse · →/tab enter dir · shift+tab up · enter accept · esc cancel"
             }
-            Mode::Pick => "↑↓ pick a line to edit · enter run · esc cancel",
+            Mode::Pick { immediate: true } => "↑↓ pick preset · or type px · enter accept · esc cancel",
+            Mode::Pick { immediate: false } => "↑↓ pick a line to edit · enter run · esc cancel",
             Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
             Mode::Help => "any key to close · : → Open full manual (browser)",
             _ => "",
@@ -372,7 +390,7 @@ impl Palette {
         };
         self.list.remove_all();
         let filtered: Vec<usize> = match self.mode.get() {
-            Mode::Pick => {
+            Mode::Pick { .. } => {
                 let offers = self.offers.borrow();
                 let shown: Vec<usize> = (0..offers.len())
                     .filter(|&i| matches(&format!("{} {}", offers[i].0, offers[i].1)) && offers[i].0 != self.entry.text())
@@ -506,9 +524,9 @@ impl Palette {
 
     /// Parse the entry into `(directory_to_list, filter_substring)`.
     fn split_dir_input(text: &str) -> (PathBuf, String) {
-        let raw = text.trim();
+        let raw = text.trim_start();
         let trimmed = raw.strip_suffix("**").unwrap_or(raw);
-        if trimmed == "~" {
+        if trimmed.trim_end() == "~" {
             return (fsops::expand("~"), String::new());
         }
         if let Some((head, tail)) = trimmed.rsplit_once('/') {
@@ -522,7 +540,21 @@ impl Palette {
     }
 
     fn refresh_dirs(self: &Rc<Self>) {
-        let text = self.entry.text();
+        let text = self.entry.text().to_string();
+        // If the user pasted an absolute path onto the pre-filled trailing `/`, snap cleanly to it.
+        if let Some(pos) = text.rfind("//") {
+            if !text.trim_start().starts_with("file://") {
+                let tail = text[pos + 1..].trim();
+                if tail.len() > 1 {
+                    let cleaned = fsops::expand(tail).display().to_string();
+                    if cleaned != text {
+                        self.entry.set_text(&cleaned);
+                        self.entry.set_position(-1);
+                        return;
+                    }
+                }
+            }
+        }
         let (base_dir, filter) = Self::split_dir_input(&text);
         let filter_lower = filter.to_lowercase();
         let include_hidden = filter.starts_with('.');
@@ -557,22 +589,25 @@ impl Palette {
             }
         }
 
+        let words: Vec<&str> = filter_lower.split_whitespace().collect();
         let mut subdirs: Vec<PathBuf> = cli::list_subdirs(&base_dir, include_hidden)
             .into_iter()
             .filter(|p| {
-                if filter_lower.is_empty() {
+                if words.is_empty() {
                     return true;
                 }
-                cli::file_name(p).to_lowercase().contains(&filter_lower)
+                let name = cli::file_name(p).to_lowercase();
+                words.iter().all(|w| name.contains(w))
             })
             .collect();
         // Prefix matches first, then natural order within each bucket.
-        if !filter_lower.is_empty() {
+        if !words.is_empty() {
+            let prefix = filter_lower.trim();
             subdirs.sort_by(|a, b| {
                 let na = cli::file_name(a);
                 let nb = cli::file_name(b);
-                let pa = !na.to_lowercase().starts_with(&filter_lower);
-                let pb = !nb.to_lowercase().starts_with(&filter_lower);
+                let pa = !na.to_lowercase().starts_with(prefix);
+                let pb = !nb.to_lowercase().starts_with(prefix);
                 pa.cmp(&pb).then_with(|| cli::natural_cmp(&na, &nb))
             });
         }
@@ -796,15 +831,23 @@ impl Palette {
                     let _ = tx.try_send(Some(text));
                 }
             }
-            Mode::Pick if self.list.selected_row().is_some() => {
-                // Picked lines go into the entry to be looked at, not straight to the shell.
+            Mode::Pick { immediate } if self.list.selected_row().is_some() => {
                 let picked = self.list.selected_row().map(|r| r.index() as usize);
                 let index = picked.and_then(|i| self.filtered.borrow().get(i).copied());
                 let text = index.map(|i| self.offers.borrow()[i].0.clone()).unwrap_or_default();
-                self.entry.set_text(&text);
-                self.entry.set_position(-1);
+                if immediate {
+                    let reply = self.reply.take();
+                    self.close();
+                    if let Some(tx) = reply {
+                        let _ = tx.try_send(Some(text));
+                    }
+                } else {
+                    // Picked lines go into the entry to be looked at, not straight to the shell.
+                    self.entry.set_text(&text);
+                    self.entry.set_position(-1);
+                }
             }
-            Mode::Prompt { .. } | Mode::Pick => {
+            Mode::Prompt { .. } | Mode::Pick { .. } => {
                 let reply = self.reply.take();
                 let text = self.entry.text().to_string();
                 self.close();
@@ -854,7 +897,7 @@ impl Palette {
             return glib::Propagation::Stop;
         }
 
-        let listing = matches!(mode, Mode::Commands | Mode::Pick | Mode::Dir { .. } | Mode::Filter);
+        let listing = matches!(mode, Mode::Commands | Mode::Pick { .. } | Mode::Dir { .. } | Mode::Filter);
         match key {
             gdk::Key::Escape => self.close(),
             gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. }) => {
@@ -872,7 +915,7 @@ impl Palette {
                 self.dir_go_up();
             }
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => match mode {
-                Mode::Commands | Mode::Pick => {
+                Mode::Commands | Mode::Pick { .. } => {
                     self.move_row(if key == gdk::Key::Tab { 1 } else { -1 })
                 }
                 Mode::Filter => {
@@ -893,7 +936,15 @@ impl Palette {
                 }
                 _ => {}
             },
-            _ => return glib::Propagation::Proceed,
+            _ => {
+                // Only reclaim focus if `entry` (including its inner `GtkText`) lost focus completely.
+                let has_entry = !matches!(mode, Mode::Closed | Mode::Help | Mode::Confirm { .. });
+                if has_entry && self.entry.focus_child().is_none() && !self.entry.has_focus() && !ctrl && !alt {
+                    self.entry.grab_focus();
+                    self.entry.set_position(-1);
+                }
+                return glib::Propagation::Proceed;
+            }
         }
         glib::Propagation::Stop
     }

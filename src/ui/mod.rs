@@ -31,6 +31,10 @@ use preview::{Preview, Shot};
 /// Thumbnails kept in memory; beyond this, off-screen ones are dropped again.
 const THUMB_CACHE: usize = 1200;
 const RECENT_DIRS: usize = 24;
+/// Default longest edge (px) for `Ctrl+C` clipboard copies (keeps paste size ~250 KB).
+pub(super) const CLIPBOARD_MAX_EDGE: i32 = 1600;
+/// JPEG quality used for clipboard copies and resized JPEG workspace exports.
+pub(super) const EXPORT_JPEG_QUALITY: i32 = 88;
 
 const HELP_LEFT: &str = "\
 <span alpha=\"60%\">MOVE &amp; VIEW</span>
@@ -47,7 +51,8 @@ const HELP_LEFT: &str = "\
 <b>alt+a</b>  <b>esc</b>      show all images
 <b>H</b> <b>L</b> / drag      manual order · <b>s</b> toggle · <b>o</b>/<b>O</b> sort
 <b>u</b>  <b>U</b>            undo / redo
-<b>:</b>  <b>!</b>  <b>y</b>/<b>Y</b>       commands · shell · copy path(s)";
+<b>:</b>  <b>!</b>  <b>y</b>/<b>Y</b>       commands · shell · copy path(s)
+<b>ctrl+c</b>          copy image (1600px; <b>:</b> for sizes/export)";
 
 const HELP_RIGHT: &str = "\
 <span alpha=\"60%\">SOURCES &amp; FILTER</span>
@@ -102,6 +107,12 @@ impl Source {
     }
 }
 
+/// What `y` or `Ctrl+C` placed on the clipboard, to hand over via `wl-copy` on quit.
+enum Yanked {
+    Text(String),
+    Image { jpeg: Option<Vec<u8>>, texture: gdk::Texture },
+}
+
 pub struct App {
     window: gtk::ApplicationWindow,
     session: RefCell<Session>,
@@ -134,8 +145,8 @@ pub struct App {
     /// Pointer position in window coordinates, as last seen over a cell.
     pointer: Cell<Option<(f32, f32)>>,
     show_names: Cell<bool>,
-    /// What `y` put on the clipboard, to hand over when quitting.
-    yanked: RefCell<Option<String>>,
+    /// What `y` or `Ctrl+C` put on the clipboard, to hand over when quitting.
+    yanked: RefCell<Option<Yanked>>,
     sort_key: Cell<SortKey>,
     sort_reversed: Cell<bool>,
     /// After binning or marking an image, move on to the next one.
@@ -1316,17 +1327,27 @@ impl App {
         }
     }
 
-    /// On Wayland a clipboard dies with its owner. If ours still holds the
-    /// yanked paths when quitting, `wl-copy` takes over (it stays behind as a
-    /// tiny background process until something else is copied).
+    /// On Wayland a clipboard dies with its owner. If ours still holds yanked
+    /// paths or a copied image when quitting, `wl-copy` takes over (it stays
+    /// behind as a tiny background process until something else is copied).
     fn keep_clipboard(&self) {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let Some(text) = self.yanked.take().filter(|_| self.window.clipboard().is_local()) else { return };
-        let child = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let Some(yanked) = self.yanked.take().filter(|_| self.window.clipboard().is_local()) else { return };
+        let (args, bytes): (&[&str], Vec<u8>) = match yanked {
+            Yanked::Text(text) => (&[], text.into_bytes()),
+            Yanked::Image { jpeg: Some(jpeg), .. } => (&["--type", "image/jpeg"], jpeg),
+            Yanked::Image { jpeg: None, texture } => (&["--type", "image/png"], texture.save_to_png_bytes().to_vec()),
+        };
+        let child = Command::new("wl-copy")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
         if let Ok(mut child) = child {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+                let _ = stdin.write_all(&bytes);
             }
             let _ = child.wait(); // returns at once: wl-copy forks to serve the clipboard
         }
@@ -1509,9 +1530,62 @@ impl App {
         }
         let text = paths.join("\n");
         self.window.clipboard().set_text(&text);
-        self.yanked.replace(Some(text));
+        self.yanked.replace(Some(Yanked::Text(text)));
         let what = if paths.len() == 1 { "path".to_string() } else { format!("{} paths", paths.len()) };
         self.say(&format!("{what} copied to the clipboard"), false);
+    }
+
+    /// `Ctrl+C` (1600px default) or palette sized copy: decode with EXIF & pending
+    /// rotation, scale to `max_edge` (`i32::MAX` for full resolution), and offer both
+    /// `image/jpeg` (compact) and `gdk::Texture` (PNG fallback) on the clipboard.
+    pub(super) fn copy_image_resized(self: &Rc<Self>, max_edge: i32) {
+        let info = {
+            let session = self.session.borrow();
+            session.selected().map(|id| {
+                let e = session.image(id);
+                (e.path.clone(), e.rotation)
+            })
+        };
+        let Some((path, turns)) = info else {
+            self.say("no image selected", true);
+            return;
+        };
+        self.say("copying image…", false);
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let encoded = gio::spawn_blocking(move || {
+                let texture = crate::thumbs::decode(&path, max_edge, turns)?;
+                let jpeg = crate::thumbs::encode_jpeg(&texture, EXPORT_JPEG_QUALITY).ok();
+                Some((texture, jpeg))
+            })
+            .await;
+            match encoded {
+                Ok(Some((texture, jpeg))) => {
+                    let (w, h) = (texture.width(), texture.height());
+                    let clipboard = app.window.clipboard();
+                    if let Some(ref jpeg_bytes) = jpeg {
+                        let providers = [
+                            gdk::ContentProvider::for_bytes(
+                                "image/jpeg",
+                                &glib::Bytes::from_owned(jpeg_bytes.clone()),
+                            ),
+                            gdk::ContentProvider::for_value(&texture.to_value()),
+                        ];
+                        let union = gdk::ContentProvider::new_union(&providers);
+                        let _ = clipboard.set_content(Some(&union));
+                    } else {
+                        clipboard.set_texture(&texture);
+                    }
+                    let size_note = jpeg
+                        .as_ref()
+                        .map(|b| format!(" ({})", format_bytes(b.len() as u64)))
+                        .unwrap_or_default();
+                    app.yanked.replace(Some(Yanked::Image { jpeg, texture }));
+                    app.say(&format!("copied {w}×{h} to clipboard{size_note}"), false);
+                }
+                _ => app.say("could not decode image for clipboard", true),
+            }
+        });
     }
 
     fn jump_to_binned(self: &Rc<Self>, forward: bool) {
@@ -1874,6 +1948,7 @@ impl App {
             (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
             (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
             (Key::a, _) if ctrl && !alt => self.select_all(),
+            (Key::c, _) if ctrl && !alt => self.copy_image_resized(CLIPBOARD_MAX_EDGE),
             (Key::f, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_filter(self.clone(), false));
             }
@@ -2004,5 +2079,13 @@ impl App {
     fn selected_name(&self) -> Option<String> {
         let session = self.session.borrow();
         session.selected().map(|id| file_name(&session.image(id).path))
+    }
+}
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (bytes + 512) / 1024)
     }
 }

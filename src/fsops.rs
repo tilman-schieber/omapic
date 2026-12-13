@@ -73,6 +73,36 @@ pub fn plan(op: Op, files: &[PathBuf], dest: &Path, order_prefix: bool) -> Resul
     Ok(Plan { op, steps })
 }
 
+/// Build a collision-checked plan that exports `files` (in display order) into
+/// `dest` as `.jpg` files (preserving file stems, with optional `001_` prefix).
+pub fn plan_export_jpeg(files: &[PathBuf], dest: &Path, order_prefix: bool) -> Result<Plan, String> {
+    if files.is_empty() {
+        return Err("no images in this workspace".into());
+    }
+    let width = prefix_width(files.len());
+    let mut steps = Vec::with_capacity(files.len());
+    for (i, src) in files.iter().enumerate() {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("unusable file name: {}", src.display()))?;
+        let base = if order_prefix { strip_order_prefix(name) } else { name };
+        let stem = Path::new(base)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(base);
+        let out_name = if order_prefix {
+            format!("{:0width$}_{stem}.jpg", i + 1)
+        } else {
+            format!("{stem}.jpg")
+        };
+        steps.push(Step { src: src.clone(), dst: dest.join(out_name) });
+    }
+    check(Op::Copy, &steps)?;
+    Ok(Plan { op: Op::Copy, steps })
+}
+
 fn check(op: Op, steps: &[Step]) -> Result<(), String> {
     let mut problems = Vec::new();
     let sources: HashSet<&Path> = steps.iter().map(|s| s.src.as_path()).collect();
@@ -288,9 +318,66 @@ fn splice(path: &Path, file: &mut fs::File, replace: std::ops::Range<u64>, inser
     written
 }
 
-/// Expand a leading `~` and make the path absolute.
+/// Expand a leading `~`, clean up pasted paths (quotes, `\ `, `file://`, accidental `old//new`),
+/// and make absolute.
 pub fn expand(input: &str) -> PathBuf {
-    let input = input.trim();
+    let mut s = input.trim();
+    if let Some(pos) = s.rfind("file://") {
+        let decoded = percent_decode(&s[pos + 7..]);
+        let p = PathBuf::from(decoded);
+        return std::path::absolute(&p).unwrap_or(p);
+    }
+    // Pasting an absolute path after the pre-filled trailing `/` yields `old//new`.
+    if let Some(pos) = s.rfind("//") {
+        let tail = &s[pos + 1..]; // starts with single `/`
+        if tail.len() > 1 {
+            s = tail;
+        }
+    }
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
+    {
+        s = &s[1..s.len() - 1];
+    }
+    let candidate = resolve_tilde(s);
+    if !candidate.exists() && s.contains("\\ ") {
+        let unescaped = s.replace("\\ ", " ");
+        let alt = resolve_tilde(&unescaped);
+        if alt.exists() || alt.parent().is_some_and(Path::is_dir) {
+            return alt;
+        }
+    }
+    candidate
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_tilde(input: &str) -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path = match input.strip_prefix('~') {
         Some("") => home,
@@ -300,21 +387,22 @@ pub fn expand(input: &str) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// Tab completion for directory prompts: longest common completion of `input`.
+/// Tab completion for directory prompts: longest common completion of `input` (case-insensitive).
 pub fn complete_dir(input: &str) -> Option<String> {
     let (head, partial) = input.rsplit_once('/')?;
     let dir = expand(&format!("{head}/"));
+    let partial_lower = partial.to_lowercase();
     let mut matches: Vec<String> = fs::read_dir(dir)
         .ok()?
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with(partial) && (partial.starts_with('.') || !n.starts_with('.')))
+        .filter(|n| n.to_lowercase().starts_with(&partial_lower) && (partial.starts_with('.') || !n.starts_with('.')))
         .collect();
     matches.sort();
     let first = matches.first()?.clone();
     let common = matches.iter().fold(first.len(), |len, m| {
-        first.bytes().zip(m.bytes()).take(len).take_while(|(a, b)| a == b).count()
+        first.bytes().zip(m.bytes()).take(len).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
     });
     let mut end = common;
     while !first.is_char_boundary(end) {
@@ -496,6 +584,44 @@ mod tests {
         assert_eq!(complete_dir(&format!("{base}/a")), Some(format!("{base}/alp")));
         assert_eq!(complete_dir(&format!("{base}/b")), Some(format!("{base}/beta/")));
         assert_eq!(complete_dir(&format!("{base}/z")), None);
+        fs::create_dir(dir.join("Oktober Taufe Jonathan")).unwrap();
+        assert_eq!(
+            complete_dir(&format!("{base}/okt")),
+            Some(format!("{base}/Oktober Taufe Jonathan/"))
+        );
+        assert_eq!(expand(&format!("'{base}/Oktober Taufe Jonathan'")), dir.join("Oktober Taufe Jonathan"));
+        assert_eq!(expand(&format!("{base}/Oktober\\ Taufe\\ Jonathan")), dir.join("Oktober Taufe Jonathan"));
+        assert_eq!(
+            expand(&format!("/some/old/dir//{base}/Oktober Taufe Jonathan")),
+            dir.join("Oktober Taufe Jonathan")
+        );
+        assert_eq!(
+            expand(&format!("file://{base}/Oktober%20Taufe%20Jonathan")),
+            dir.join("Oktober Taufe Jonathan")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_jpeg_plan_maps_ext_and_checks_collisions() {
+        let dir = tmp("export-jpg");
+        let a = touch(&dir, "002_photo.PNG");
+        let b = touch(&dir, "DSC001.JPG");
+        let out = dir.join("web");
+        let plan = plan_export_jpeg(&[a.clone(), b.clone()], &out, true).unwrap();
+        assert_eq!(plan.steps[0].dst, out.join("001_photo.jpg"));
+        assert_eq!(plan.steps[1].dst, out.join("002_DSC001.jpg"));
+
+        // Stem collision across different extensions is caught up front.
+        let c = touch(&dir, "DSC001.png");
+        let err = plan_export_jpeg(&[b.clone(), c], &out, false).unwrap_err();
+        assert!(err.contains("both become"), "{err}");
+
+        // Existing destination file is caught up front.
+        fs::create_dir(&out).unwrap();
+        touch(&out, "DSC001.jpg");
+        let err = plan_export_jpeg(&[b], &out, false).unwrap_err();
+        assert!(err.contains("exists"), "{err}");
         fs::remove_dir_all(dir).unwrap();
     }
 }
