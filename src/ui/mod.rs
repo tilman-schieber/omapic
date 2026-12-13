@@ -1663,7 +1663,10 @@ impl App {
     }
 
     fn show_workspace(self: &Rc<Self>, view: u8) {
-        self.session.borrow_mut().set_active(view);
+        let mut session = self.session.borrow_mut();
+        let next = if view != 0 && session.active() == view { 0 } else { view };
+        session.set_active(next);
+        drop(session);
         self.hovered.set(None);
         self.sync();
     }
