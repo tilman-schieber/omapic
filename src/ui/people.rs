@@ -53,6 +53,8 @@ pub struct PeopleOverlay {
     crop_generation: Cell<u64>,
     existing_names: RefCell<Vec<String>>,
     filtered_names: RefCell<Vec<String>>,
+    /// Closest already-named person suggestion for the current unnamed cluster.
+    suggested: RefCell<Option<(String, f32)>>,
     cluster_reply: RefCell<Option<async_channel::Sender<ClusterAction>>>,
     face_reply: RefCell<Option<async_channel::Sender<FaceAction>>>,
     focus_return: RefCell<Option<gtk::Widget>>,
@@ -112,6 +114,7 @@ impl PeopleOverlay {
             crop_generation: Cell::new(0),
             existing_names: RefCell::default(),
             filtered_names: RefCell::default(),
+            suggested: RefCell::default(),
             cluster_reply: RefCell::default(),
             face_reply: RefCell::default(),
             focus_return: RefCell::default(),
@@ -180,17 +183,26 @@ impl PeopleOverlay {
         self.cluster_reply.replace(Some(tx));
         self.mode.set(Mode::Cluster);
         self.existing_names.replace(named_people);
+        self.suggested.replace(cluster.suggested.clone());
 
         let photos = if cluster.photo_count == 1 { "photo" } else { "photos" };
+        let closest = match &cluster.suggested {
+            Some((name, sim)) => format!("  ·  closest: @{name} ({:.0}%)", sim * 100.0),
+            None => String::new(),
+        };
         self.title.set_label(&format!(
-            "@{}  ·  {} {photos}   [{}/{total} · {unnamed_left} unnamed]",
+            "@{}  ·  {} {photos}{closest}   [{}/{total} · {unnamed_left} unnamed]",
             cluster.name,
             cluster.photo_count,
             index + 1,
         ));
-        self.hint.set_label(
-            "enter name & next (empty skips) · tab complete · ←→ skip · ctrl+i ignore · ctrl+o open photos · esc close",
-        );
+        let tab_hint = match &cluster.suggested {
+            Some((name, _)) => format!("tab accept @{name}"),
+            None => "tab complete".into(),
+        };
+        self.hint.set_label(&format!(
+            "enter name & next (empty skips) · {tab_hint} · ←→ skip · ctrl+i ignore · ctrl+o open photos · esc close"
+        ));
         self.entry.set_text("");
         self.root.set_visible(true);
         self.refilter();
@@ -218,6 +230,7 @@ impl PeopleOverlay {
         self.face_reply.replace(Some(tx));
         self.mode.set(Mode::SingleFace);
         self.existing_names.replace(named_people);
+        self.suggested.replace(None);
 
         let current = match &face.person {
             Some(p) => format!("currently @{p}"),
@@ -290,6 +303,7 @@ impl PeopleOverlay {
     fn refilter(&self) {
         let query = self.entry.text().trim().trim_start_matches('@').to_lowercase();
         let names = self.existing_names.borrow();
+        let suggested = self.suggested.borrow().clone();
         let mut shown: Vec<String> = names
             .iter()
             .filter(|n| query.is_empty() || n.contains(&query))
@@ -302,9 +316,30 @@ impl PeopleOverlay {
                 pa.cmp(&pb).then_with(|| a.cmp(b))
             });
         }
+        // Float the closest ArcFace suggestion to the top so `Tab` + `Enter` merges it immediately.
+        if let Some((ref sug_name, _)) = suggested {
+            if query.is_empty() || sug_name.contains(&query) {
+                shown.retain(|n| n != sug_name);
+                shown.insert(0, sug_name.clone());
+            }
+        }
         shown.truncate(12);
         self.list.remove_all();
         for name in &shown {
+            if let Some((ref sug_name, sim)) = suggested {
+                if name == sug_name {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                    let left = gtk::Label::builder().label(format!("@{name}")).xalign(0.0).hexpand(true).build();
+                    let right = gtk::Label::builder()
+                        .label(format!("closest match · {:.0}% (tab)", sim * 100.0))
+                        .css_classes(["palette-note"])
+                        .build();
+                    row.append(&left);
+                    row.append(&right);
+                    self.list.append(&row);
+                    continue;
+                }
+            }
             let label = gtk::Label::builder().label(format!("@{name}")).xalign(0.0).build();
             self.list.append(&label);
         }

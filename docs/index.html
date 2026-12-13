@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>omapic — workflow guide</title>
+<style>
+  :root {
+    --bg: #111318;
+    --panel: #171a21;
+    --border: #262b36;
+    --text: #e3e7ef;
+    --muted: #8f98a8;
+    --accent: #7dc4e4;
+    --accent-soft: rgba(125, 196, 228, 0.12);
+    --green: #8bd5ca;
+    --kbd-bg: #1f2430;
+    --code-bg: #0c0e12;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 220px minmax(0, 740px);
+    justify-content: center;
+    gap: 48px;
+    padding: 44px 24px 96px;
+  }
+  nav {
+    position: sticky;
+    top: 36px;
+    align-self: start;
+  }
+  .brand {
+    font: 700 18px/1.2 ui-monospace, "JetBrains Mono", monospace;
+    letter-spacing: -0.02em;
+    margin: 0 0 6px;
+  }
+  .tagline {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 0 0 22px;
+  }
+  nav a {
+    display: block;
+    color: var(--muted);
+    text-decoration: none;
+    padding: 5px 0;
+    font-size: 13.5px;
+    transition: color 0.12s;
+  }
+  nav a:hover { color: var(--text); }
+  nav .sep {
+    border-top: 1px solid var(--border);
+    margin: 14px 0;
+  }
+  main { min-width: 0; }
+  h1 {
+    font-size: 28px;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    margin: 0 0 10px;
+  }
+  .lead {
+    color: var(--muted);
+    font-size: 16px;
+    margin: 0 0 36px;
+  }
+  section {
+    padding-top: 32px;
+    margin-top: 32px;
+    border-top: 1px solid var(--border);
+  }
+  section:first-of-type {
+    padding-top: 0;
+    margin-top: 0;
+    border-top: 0;
+  }
+  h2 {
+    font-size: 19px;
+    letter-spacing: -0.01em;
+    margin: 0 0 12px;
+    color: var(--text);
+  }
+  h3 {
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 22px 0 8px;
+  }
+  p { margin: 0 0 12px; }
+  ul, ol { margin: 0 0 14px; padding-left: 20px; }
+  li { margin: 5px 0; }
+  kbd {
+    display: inline-block;
+    font: 600 12px/1 ui-monospace, "JetBrains Mono", monospace;
+    background: var(--kbd-bg);
+    border: 1px solid var(--border);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 3px 6px;
+    color: var(--text);
+    vertical-align: baseline;
+  }
+  code {
+    font: 13px/1.5 ui-monospace, "JetBrains Mono", monospace;
+    background: var(--panel);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--accent);
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    overflow-x: auto;
+    margin: 12px 0 16px;
+  }
+  pre code {
+    background: none;
+    padding: 0;
+    color: var(--text);
+  }
+  .flow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin: 14px 0 18px;
+    font-size: 14px;
+  }
+  .flow span.arrow { color: var(--muted); }
+  .flow strong { color: var(--accent); font-weight: 600; }
+  .note {
+    background: var(--accent-soft);
+    border-left: 3px solid var(--accent);
+    padding: 10px 14px;
+    border-radius: 0 6px 6px 0;
+    margin: 14px 0;
+    font-size: 14px;
+  }
+  .recipes {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 12px 0 16px;
+    font-size: 14px;
+  }
+  .recipes td, .recipes th {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .recipes th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .recipes td:first-child { white-space: nowrap; }
+  .keygrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 12px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .card h3 { margin: 0 0 10px; color: var(--accent); }
+  .card dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 12px;
+    margin: 0;
+    font-size: 13.5px;
+  }
+  .card dt { white-space: nowrap; }
+  .card dd { margin: 0; color: var(--muted); }
+  figure { margin: 18px 0; }
+  figure img {
+    width: 100%;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    display: block;
+  }
+  figcaption {
+    color: var(--muted);
+    font-size: 12.5px;
+    margin-top: 6px;
+  }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr; gap: 24px; padding: 24px 18px 64px; }
+    nav { position: static; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    nav a { display: inline-block; margin-right: 14px; }
+    nav .sep { display: none; }
+    .keygrid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav>
+    <div class="brand">omapic</div>
+    <p class="tagline">Fast keyboard photo triage &amp; local AI search.</p>
+    <a href="#core">1. Core loop</a>
+    <a href="#compare">2. Picking the best shot</a>
+    <a href="#search">3. Finding photos fast</a>
+    <a href="#people">4. People &amp; face fixes</a>
+    <a href="#shell">5. Shell &amp; pipelines</a>
+    <a href="#omapicd">6. AI indexing (omapicd)</a>
+    <div class="sep"></div>
+    <a href="#keys">Key card</a>
+  </nav>
+
+  <main>
+    <h1>Workflow Guide</h1>
+    <p class="lead">
+      <code>omapic</code> is a temporary, in-memory organizer: bins and manual order vanish on quit,
+      and files are only touched when you run a command and press <kbd>y</kbd>.
+    </p>
+
+    <section id="core">
+      <h2>1. The Core Loop</h2>
+      <div class="flow">
+        <strong>Open</strong> <kbd>Ctrl+O</kbd>
+        <span class="arrow">→</span>
+        <strong>Cull into bins</strong> <kbd>1</kbd>–<kbd>9</kbd> <kbd>m</kbd>
+        <span class="arrow">→</span>
+        <strong>Inspect a bin</strong> <kbd>Alt+1</kbd>
+        <span class="arrow">→</span>
+        <strong>Act</strong> <kbd>:</kbd>
+      </div>
+      <ol>
+        <li><strong>Start in your library or a folder:</strong> launching <code>omapic</code> with no folder opens your full indexed <strong>library</strong> newest-first (press <kbd>Ctrl+L</kbd> anytime to return to it). Press <kbd>Ctrl+O</kbd> to open a specific folder (recent folders sit right under <code>../</code>; <kbd>Shift+Enter</kbd> includes subfolders), or step across sibling folders with <kbd>[</kbd> and <kbd>]</kbd>. The leftmost pill in the status bar always shows your active source (<code>library</code>, <code>cluster: @…</code>, or folder path) followed by <code>›</code> and your active view/filter.</li>
+        <li><strong>Sort quickly into bins:</strong> press <kbd>1</kbd>–<kbd>9</kbd> (or <kbd>0</kbd>) to put the active photo into a numbered workspace, or <kbd>m</kbd> for an independent mark. Turn on auto-advance with <kbd>a</kbd> so every bin/mark jumps to the next image. Select a whole range with <kbd>v</kbd> (or <kbd>Ctrl+A</kbd>).</li>
+        <li><strong>Switch views:</strong> <kbd>Alt+1</kbd>…<kbd>Alt+9</kbd> shows only that bin, <kbd>Alt+M</kbd> shows marked photos, <kbd>Alt+U</kbd> shows what is still unbinned, and <kbd>Esc</kbd> returns to all images.</li>
+        <li><strong>Order &amp; act:</strong> press <kbd>s</kbd> inside a bin to arrange by hand (<kbd>H</kbd>/<kbd>L</kbd> or drag), then hit <kbd>:</kbd> to Move, Copy, Rename in order, Trash, build a Contact Sheet, or Save lossless JPEG rotations (<kbd>r</kbd>/<kbd>R</kbd>). Confirmations are a single <kbd>y</kbd> or <kbd>n</kbd>.</li>
+      </ol>
+      <figure>
+        <img src="screenshot.png" alt="omapic thumbnail grid, preview, and status bar">
+        <figcaption>Everything happens in one window: grid on the left, live preview and clickable tags on the right, context hints along the bottom.</figcaption>
+      </figure>
+    </section>
+
+    <section id="compare">
+      <h2>2. Picking the Sharpest Shot</h2>
+      <p>When you have 5 near-identical bursts and want to keep the sharpest one:</p>
+      <ol>
+        <li>Land on your first candidate and press <kbd>c</kbd> to pin it on the left (<strong>A</strong>).</li>
+        <li>Step through the other bursts with <kbd>←</kbd>/<kbd>→</kbd> on the right (<strong>B</strong>). Press <kbd>C</kbd> whenever <strong>B</strong> beats <strong>A</strong> to re-pin it.</li>
+        <li>Press <kbd>z</kbd> for synchronized 1:1 pixels on both panes — drag or use <kbd>Shift+Arrows</kbd> to pan both faces/eyes together.</li>
+        <li>Bin the winner (<kbd>1</kbd>) and press <kbd>c</kbd> or <kbd>Esc</kbd> to leave compare mode.</li>
+      </ol>
+    </section>
+
+    <section id="search">
+      <h2>3. Finding Photos Fast</h2>
+      <p>
+        Press <kbd>/</kbd> (or <kbd>Ctrl+F</kbd>) to filter the current view live, or <kbd>Ctrl+Shift+F</kbd> to search
+        your entire indexed SQLite library and open the matches as a new session.
+        While typing, <kbd>Tab</kbd> appends the highlighted suggestion with <strong>AND</strong>, and <kbd>Shift+Tab</kbd> appends with <strong>OR</strong>.
+      </p>
+      <table class="recipes">
+        <thead>
+          <tr><th>Query</th><th>Finds</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>@alice @bob</code></td><td>Photos with <em>both</em> Alice and Bob</td></tr>
+          <tr><td><code>@alice (@bob, @claire)</code></td><td>Alice with either Bob <em>or</em> Claire (<code>,</code> and <code>|</code> mean OR)</td></tr>
+          <tr><td><code>loc:rio #beach -blurry</code></td><td>Beach photos in Rio, excluding blurry shots (<code>-</code> means NOT)</td></tr>
+          <tr><td><code>@alice "golden hour"</code></td><td>Bare words and phrases match captions, tags, locations, people, and filenames</td></tr>
+          <tr><td><code>fuji loc:spain</code></td><td>Only Fujifilm photos from Spain (if filenames include <code>_fuji_</code>)</td></tr>
+          <tr><td><code>faces:2+ #sunset</code></td><td>Sunset photos with at least 2 detected faces (also <code>faces:0</code>, <code>1-3</code>)</td></tr>
+        </tbody>
+      </table>
+      <div class="note">
+        <strong>Two zero-typing shortcuts:</strong> press <kbd>t</kbd> to start a filter seeded with the selected photo's own people, tags, and location — or simply <strong>click any <code>loc:</code>, <code>@person</code>, or <code>#tag</code> chip</strong> underneath the preview to narrow your view.
+      </div>
+    </section>
+
+    <section id="people">
+      <h2>4. Naming People &amp; Fixing Face Mistakes</h2>
+      <p>
+        <code>omapic</code> stays strictly read-only on SQLite and delegates all edits to <code>omapicd</code>.
+        Corrections are permanent and respected across future re-scans and reclustering.
+      </p>
+      <h3>Rapid cluster naming (<kbd>p</kbd>)</h3>
+      <ol>
+        <li>Press <kbd>p</kbd> from anywhere to open the 4-crop face triage overlay (largest unnamed clusters first).</li>
+        <li>Type a name and hit <kbd>Enter</kbd> to rename (or type an existing name to merge two clusters) and jump straight to the next person. Use underscores for disambiguation (e.g. <code>alex_work</code>) so names stay single unquoted tokens.</li>
+        <li>Press <kbd>Ctrl+I</kbd> to permanently ignore a stranger/crowd cluster, or <kbd>Ctrl+O</kbd> to open that cluster's photos with face boxes highlighted in green.</li>
+      </ol>
+      <h3>Fixing a single false positive (<kbd>b</kbd>)</h3>
+      <p>
+        Press <kbd>b</kbd> to toggle face bounding boxes on the preview, then <strong>click any box</strong> to reassign it to the right person (locks it), reject the wrong match permanently, or mark a statue/painting/poster as <em>not a face</em>.
+        For bulk fixes (e.g. an entire photo of paintings or a group shot), use <kbd>:</kbd> → <em>Reject person…</em>, <em>Reassign person…</em>, <em>Mark faces as not a face…</em>, or <em>Reject AI tag…</em>.
+      </p>
+    </section>
+
+    <section id="shell">
+      <h2>5. Custom Shell Commands &amp; Pipelines</h2>
+      <ul>
+        <li>Press <kbd>!</kbd> to run any shell command on the images currently shown (with history and editable suggestions). Use <code>{}</code> to run once per file, <code>{+}</code> for all files at once, <code>{.}</code> for path without extension, and <code>{/}</code> for basename. Newly created files join the session automatically.</li>
+        <li>Use <code>omapic</code> inside Unix pipelines with <code>--print</code> / <code>--print0</code>:
+<pre><code>omapic --print0 ~/Pictures/2026/ | xargs -0 cp -t ~/Selected/</code></pre>
+        </li>
+      </ul>
+    </section>
+
+    <section id="omapicd">
+      <h2>6. Background AI Indexing (<code>omapicd</code>)</h2>
+      <p>
+        <code>omapicd</code> writes to <code>~/.local/share/omapic/index.db</code> (WAL mode; <code>omapic</code> live-reloads changes automatically).
+        Indexing runs in two stages:
+      </p>
+      <ul>
+        <li><strong>Stage 1 (<code>--fast</code>, ONNX + EXIF):</strong> face detection/recognition (SCRFD + ArcFace), 125 core SigLIP 2 tags, and offline EXIF GPS reverse-geocoding. Fast enough to run first across years of photos so you can name people in <kbd>p</kbd>.</li>
+        <li><strong>Stage 2 (Ollama <code>qwen3-vl:8b</code>):</strong> one-sentence descriptions + open-ended tags, enriched with each photo's location, date, and already-named people. Stage 1 ONNX models are automatically unloaded before Stage 2 runs.</li>
+      </ul>
+<pre><code># One-time model download (SCRFD, ArcFace, SigLIP 2)
+omapicd models pull
+
+# Fast Stage 1 pass (faces + core tags + GPS)
+omapicd scan --fast ~/Pictures/2026
+
+# Full scan (Stage 1 + Stage 2 Ollama VLM) — resumable anytime
+omapicd scan ~/Pictures/2026
+
+# Re-caption already-indexed photos with updated people/location context
+omapicd scan --retag-vlm ~/Pictures/2026
+
+# Check progress or prune tiny unnamed clusters (&lt; 3 photos)
+omapicd status
+omapicd people prune --min-photos 3</code></pre>
+    </section>
+
+    <section id="keys">
+      <h2>Key Card</h2>
+      <div class="keygrid">
+        <div class="card">
+          <h3>Browse &amp; Compare</h3>
+          <dl>
+            <dt><kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> / arrows</dt><dd>Move grid selection</dd>
+            <dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Enlarge preview</dd>
+            <dt><kbd>c</kbd> / <kbd>C</kbd></dt><dd>2-up compare / re-pin A</dd>
+            <dt><kbd>z</kbd></dt><dd>1:1 actual pixels (drag / <kbd>Shift+Arrows</kbd> pan)</dd>
+            <dt><kbd>Ctrl+L</kbd> / <kbd>Ctrl+O</kbd></dt><dd>Entire indexed library / open folder</dd>
+            <dt><kbd>Ctrl+Shift+O</kbd></dt><dd>Add folder to current view</dd>
+            <dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Previous / next sibling folder</dd>
+            <dt><kbd>+</kbd> <kbd>-</kbd> / <kbd>f</kbd> / <kbd>i</kbd></dt><dd>Thumb size / filenames / EXIF info</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h3>Organize &amp; Act</h3>
+          <dl>
+            <dt><kbd>1</kbd>…<kbd>9</kbd>, <kbd>0</kbd></dt><dd>Toggle bin (workspace)</dd>
+            <dt><kbd>m</kbd></dt><dd>Toggle independent mark</dd>
+            <dt><kbd>v</kbd> / <kbd>Ctrl+A</kbd></dt><dd>Range select / select all</dd>
+            <dt><kbd>a</kbd></dt><dd>Auto-advance on bin/mark</dd>
+            <dt><kbd>Alt+1..0</kbd> / <kbd>Alt+M</kbd> / <kbd>Alt+U</kbd></dt><dd>Show bin / marked / unbinned</dd>
+            <dt><kbd>s</kbd> / <kbd>H</kbd> <kbd>L</kbd></dt><dd>Manual order / reorder</dd>
+            <dt><kbd>o</kbd> / <kbd>O</kbd></dt><dd>Cycle sort / reverse sort</dd>
+            <dt><kbd>r</kbd> / <kbd>R</kbd> · <kbd>u</kbd> / <kbd>U</kbd></dt><dd>Rotate · undo / redo</dd>
+            <dt><kbd>y</kbd> / <kbd>Y</kbd></dt><dd>Copy selected / all shown paths</dd>
+            <dt><kbd>:</kbd> / <kbd>!</kbd></dt><dd>Commands / shell command</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h3>Filter &amp; Search</h3>
+          <dl>
+            <dt><kbd>/</kbd> / <kbd>Ctrl+F</kbd></dt><dd>Live boolean filter</dd>
+            <dt><kbd>t</kbd></dt><dd>Filter from selected photo's tags</dd>
+            <dt><kbd>Ctrl+Shift+F</kbd></dt><dd>Search entire SQLite library</dd>
+            <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Complete facet as AND / OR</dd>
+            <dt><kbd>Esc</kbd></dt><dd>Back out (zoom → compare → filter → all)</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h3>People &amp; AI</h3>
+          <dl>
+            <dt><kbd>p</kbd></dt><dd>Name face clusters (4 crops each)</dd>
+            <dt><kbd>b</kbd></dt><dd>Toggle face boxes (click box to edit)</dd>
+            <dt><kbd>Ctrl+I</kbd> <em>(in p)</em></dt><dd>Ignore cluster permanently</dd>
+            <dt><kbd>Ctrl+O</kbd> <em>(in p)</em></dt><dd>Open cluster's photos highlighted</dd>
+            <dt><kbd>?</kbd> / <kbd>q</kbd></dt><dd>Quick key sheet / quit</dd>
+          </dl>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

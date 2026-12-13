@@ -9,7 +9,7 @@ use gtk::prelude::GtkWindowExt;
 
 use super::palette::FilterSnapshot;
 use super::people::{ClusterAction, FaceAction};
-use super::App;
+use super::{App, Source};
 use crate::cli::file_name;
 use crate::fsops::{self, Op};
 use crate::meta::{self, FaceBox};
@@ -20,6 +20,7 @@ use crate::{history, shell};
 
 #[derive(Clone, Copy)]
 enum Command {
+    OpenLibrary,
     Open,
     Add,
     SearchLibrary,
@@ -38,9 +39,11 @@ enum Command {
     OpenFolder,
     Unbin,
     Help,
+    Manual,
 }
 
 const COMMANDS: &[(&str, Command)] = &[
+    ("Open entire indexed library (Ctrl+L)", Command::OpenLibrary),
     ("Open folder… (new session)", Command::Open),
     ("Add folder to what is shown…", Command::Add),
     ("Search indexed library… (new session)", Command::SearchLibrary),
@@ -62,6 +65,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Open containing folder", Command::OpenFolder),
     ("Remove selected image from workspace", Command::Unbin),
     ("Keyboard shortcuts", Command::Help),
+    ("Open full manual (browser)", Command::Manual),
 ];
 
 pub fn titles() -> Vec<&'static str> {
@@ -74,7 +78,23 @@ pub async fn run(app: Rc<App>, index: usize) {
     }
 }
 
-/// `Ctrl+O`, and what an empty window starts with.
+/// `Ctrl+L`: open the entire indexed library newest-first.
+pub async fn run_open_library(app: Rc<App>) {
+    execute(app, Command::OpenLibrary).await;
+}
+
+/// Startup auto-open of the entire indexed library (falls back to `Ctrl+O` if empty).
+pub async fn run_open_library_initial(app: Rc<App>) {
+    match open_library(&app, false).await {
+        Ok(Some(msg)) => app.say(&msg, false),
+        Ok(None) => {}
+        Err(_) => {
+            execute(app, Command::Open).await;
+        }
+    }
+}
+
+/// `Ctrl+O`, and what an empty window starts with when no index exists.
 pub async fn run_open(app: Rc<App>) {
     execute(app, Command::Open).await;
 }
@@ -104,6 +124,7 @@ pub async fn run_filter(app: Rc<App>, seed_from_selected: bool) {
     let previous = app.session.borrow().filter().clone();
     let seed_id = if seed_from_selected { app.session.borrow().selected() } else { None };
     let base_view = app.base_view_name();
+    let source_label = app.source().short_label();
     let base_count = app.session.borrow().active_base_count();
     let weak = Rc::downgrade(&app);
     let chosen = app
@@ -115,13 +136,17 @@ pub async fn run_filter(app: Rc<App>, seed_from_selected: bool) {
             };
             let (matched, facets) = {
                 let mut session = app.session.borrow_mut();
-                session.set_filter(query.clone());
-                session.facets_for(&query, seed_id)
+                session.set_filter_and_facets(query, seed_id)
             };
             app.sync();
             let prefix = if seed_from_selected { "Filter (selected photo's tags first)" } else { "Filter" };
+            let scope = if base_view == "all images" {
+                source_label.clone()
+            } else {
+                format!("{source_label} › {base_view}")
+            };
             FilterSnapshot {
-                title: format!("{prefix} {base_view} — {matched} / {base_count}"),
+                title: format!("{prefix} {scope} — {matched} / {base_count}"),
                 facets,
             }
         })
@@ -201,6 +226,7 @@ pub async fn confirm_quit(app: Rc<App>) {
 
 async fn execute(app: Rc<App>, command: Command) {
     let result = match command {
+        Command::OpenLibrary => open_library(&app, true).await,
         Command::Open => open(&app).await,
         Command::Add => add(&app).await,
         Command::SearchLibrary => search_library(&app).await,
@@ -225,6 +251,7 @@ async fn execute(app: Rc<App>, command: Command) {
             app.palette.open_help();
             Ok(None)
         }
+        Command::Manual => open_manual(&app),
     };
     match result {
         Ok(Some(done)) => app.say(&done, false),
@@ -378,6 +405,33 @@ async fn save_rotations(app: &Rc<App>) -> Outcome {
     }
 }
 
+/// Load the entire indexed library (newest-first, single off-thread SQLite read).
+async fn open_library(app: &Rc<App>, confirm_discard: bool) -> Outcome {
+    let Some(db) = app.db_path().cloned() else {
+        return Err("no AI index database configured".into());
+    };
+    if !db.is_file() {
+        return Err(format!("no AI index database at {}", crate::cli::short_path(&db)));
+    }
+    if confirm_discard {
+        if let Some(lost) = app.session.borrow().work_summary() {
+            let question = format!("Discard the current session ({lost})?");
+            if app.palette.ask_yes_no(&question, false).await != Some(true) {
+                return Ok(None);
+            }
+        }
+    }
+    app.say("loading library…", false);
+    let entries = gio::spawn_blocking(move || meta::load_library(&db))
+        .await
+        .map_err(|_| "library load crashed".to_string())??;
+    if entries.is_empty() {
+        return Err("indexed library is empty (run `omapicd scan`)".into());
+    }
+    let count = app.open_with_meta(entries, Source::Library);
+    Ok(Some(format!("{count} images in library (newest first · / to filter)")))
+}
+
 /// A new session in the same window: a folder, or an image to open its folder at.
 async fn open(app: &Rc<App>) -> Outcome {
     let title = "Open folder (or image) — starts a new session";
@@ -426,7 +480,11 @@ async fn open(app: &Rc<App>) -> Outcome {
             return Ok(None);
         }
     }
-    let count = app.open(input);
+    let source = match &input.dir {
+        Some(dir) => Source::Folder { path: dir.clone(), recursive },
+        None => Source::Files,
+    };
+    let count = app.open(input, source);
     let suffix = if recursive { " (with subfolders)" } else { "" };
     Ok(Some(format!("{count} images · {}{suffix}", crate::cli::short_path(&path))))
 }
@@ -467,7 +525,10 @@ async fn sibling(app: &Rc<App>, forward: bool) -> Outcome {
             return Ok(None);
         }
     }
-    let count = app.open(crate::cli::Input { paths, select: None, dir: Some(dir.clone()) });
+    let count = app.open(
+        crate::cli::Input { paths, select: None, dir: Some(dir.clone()) },
+        Source::Folder { path: dir.clone(), recursive: false },
+    );
     Ok(Some(format!("{count} images · {} ({index}/{total})", crate::cli::file_name(&dir))))
 }
 
@@ -484,9 +545,13 @@ async fn search_library(app: &Rc<App>) -> Outcome {
         .await
         .unwrap_or_default();
     let db_label = crate::cli::short_path(&db);
+    let initial = match app.source() {
+        Source::LibraryQuery(q) => q,
+        _ => String::new(),
+    };
     let Some(text) = app
         .palette
-        .ask_filter("", move |_| FilterSnapshot {
+        .ask_filter(&initial, move |_| FilterSnapshot {
             title: format!("Search indexed library ({db_label})"),
             facets: facets.clone(),
         })
@@ -496,14 +561,14 @@ async fn search_library(app: &Rc<App>) -> Outcome {
     };
     let query = Query::parse(&text);
     if query.is_empty() {
-        return Ok(None);
+        return open_library(app, true).await;
     }
     app.say("searching index…", false);
     let query_clone = query.clone();
-    let paths = gio::spawn_blocking(move || meta::search_library(&db, &query_clone))
+    let entries = gio::spawn_blocking(move || meta::search_library_with_meta(&db, &query_clone))
         .await
         .map_err(|_| "library search crashed".to_string())??;
-    if paths.is_empty() {
+    if entries.is_empty() {
         return Err(format!("no indexed images match '{}'", query.raw));
     }
     if let Some(lost) = app.session.borrow().work_summary() {
@@ -512,8 +577,7 @@ async fn search_library(app: &Rc<App>) -> Outcome {
             return Ok(None);
         }
     }
-    let dir = crate::cli::common_parent(&paths);
-    let count = app.open(crate::cli::Input { paths, select: None, dir });
+    let count = app.open_with_meta(entries, Source::LibraryQuery(query.raw.clone()));
     Ok(Some(format!("{count} images matching '{}'", query.raw)))
 }
 
@@ -589,10 +653,10 @@ async fn name_people(app: &Rc<App>) -> Outcome {
                 let query = Query::parse(&format!("@{}", current.name));
                 let db_q = db.clone();
                 let q_clone = query.clone();
-                let paths = gio::spawn_blocking(move || meta::search_library(&db_q, &q_clone))
+                let entries = gio::spawn_blocking(move || meta::search_library_with_meta(&db_q, &q_clone))
                     .await
                     .map_err(|_| "library search crashed".to_string())??;
-                if paths.is_empty() {
+                if entries.is_empty() {
                     return Err(format!("no photos found for @{}", current.name));
                 }
                 if let Some(lost) = app.session.borrow().work_summary() {
@@ -601,8 +665,7 @@ async fn name_people(app: &Rc<App>) -> Outcome {
                         return Ok(None);
                     }
                 }
-                let dir = crate::cli::common_parent(&paths);
-                let count = app.open(crate::cli::Input { paths, select: None, dir });
+                let count = app.open_with_meta(entries, Source::Cluster(current.name.clone()));
                 app.preview.set_show_faces(true);
                 app.set_pinned_highlight(Some(current.name.clone()));
                 return Ok(Some(format!("{count} photos of @{} (click any face box to edit)", current.name)));
@@ -826,10 +889,41 @@ fn open_folder(app: &Rc<App>) -> Outcome {
     Ok(Some(format!("opened folder of {}", app.selected_name().unwrap_or_default())))
 }
 
+fn find_manual() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("omapic/docs/index.html"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join(".local/share/omapic/docs/index.html"));
+    }
+    candidates.push(PathBuf::from("/usr/share/doc/omapic/index.html"));
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/index.html"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn open_manual(app: &Rc<App>) -> Outcome {
+    if let Some(path) = find_manual() {
+        let file = gio::File::for_path(&path);
+        gtk::FileLauncher::new(Some(&file)).launch(
+            Some(&app.window),
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+        Ok(Some(format!("opened manual ({})", crate::cli::short_path(&path))))
+    } else {
+        gtk::UriLauncher::new("https://github.com/tilman-schieber/omapic/blob/main/docs/index.html")
+            .launch(Some(&app.window), gio::Cancellable::NONE, |_| {});
+        Ok(Some("opened online manual".into()))
+    }
+}
+
 // ── AI index feedback commands (delegated to `omapicd`) ──────────────────
 
-/// Infer a person name from the active `@person` filter or the selected photo.
+/// Infer a person name from a cluster source, active `@person` filter, or selected photo.
 fn suggested_person(app: &Rc<App>) -> String {
+    if let Source::Cluster(name) = app.source() {
+        return name;
+    }
     let session = app.session.borrow();
     if let Some(tok) = session
         .filter()
@@ -973,6 +1067,12 @@ async fn rename_person(app: &Rc<App>) -> Outcome {
         return Ok(None);
     }
     let msg = run_omapicd(app, vec!["people".into(), "rename".into(), old.clone(), new.clone()]).await?;
+    if let Source::Cluster(cur) = app.source() {
+        if cur == old {
+            app.set_source(Source::Cluster(new.clone()));
+            app.set_pinned_highlight(Some(new.clone()));
+        }
+    }
     // If the active filter mentions `@old`, update it to `@new` so the view stays populated.
     let updated_filter = {
         let session = app.session.borrow();

@@ -45,4 +45,6 @@ package() {
   install -Dm644 data/org.omapic.Omapic.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.omapic.Omapic.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 docs/index.html "$pkgdir/usr/share/doc/omapic/index.html"
+  install -Dm644 docs/screenshot.png "$pkgdir/usr/share/doc/omapic/screenshot.png"
 }

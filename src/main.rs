@@ -20,7 +20,8 @@ use gtk::prelude::*;
 const USAGE: &str = "\
 omapic — keyboard-driven image viewer and temporary organizer
 
-  omapic               images of the current directory
+  omapic               open indexed library (or current directory if it has images)
+  omapic -l, --library open the entire indexed library newest-first
   omapic image.jpg     images of that file's directory, image.jpg selected
   omapic DIR           images of DIR
   omapic *.jpg …       exactly the given files
@@ -44,6 +45,7 @@ fn main() -> gtk::glib::ExitCode {
 
     let mut print = None;
     let mut recursive = false;
+    let mut library = false;
     let mut db_override: Option<PathBuf> = None;
     let mut args = Vec::new();
     let mut iter = raw.into_iter();
@@ -56,6 +58,7 @@ fn main() -> gtk::glib::ExitCode {
                 }
             }
             "-r" | "--recursive" => recursive = true,
+            "-l" | "--library" => library = true,
             "--db" => {
                 if let Some(p) = iter.next() {
                     db_override = Some(PathBuf::from(p));
@@ -75,7 +78,13 @@ fn main() -> gtk::glib::ExitCode {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     application.connect_activate(move |application| {
-        ui::build(application, cli::resolve(&args, recursive), print, db_path.clone());
+        let input = if library {
+            cli::Input { paths: Vec::new(), select: None, dir: None }
+        } else {
+            cli::resolve(&args, recursive)
+        };
+        let explicit_files = !library && !args.is_empty() && input.dir.is_none();
+        ui::build(application, input, recursive, library, explicit_files, print, db_path.clone());
     });
     application.run_with_args::<&str>(&[])
 }

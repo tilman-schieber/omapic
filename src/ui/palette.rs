@@ -62,7 +62,7 @@ pub struct Palette {
     entry: gtk::Entry,
     list_scroller: gtk::ScrolledWindow,
     list: gtk::ListBox,
-    help: gtk::Label,
+    help: gtk::Box,
     /// What a confirmation is about to do, or syntax help for prompts.
     detail: gtk::Label,
     hint: gtk::Label,
@@ -82,6 +82,8 @@ pub struct Palette {
     /// Note labels for `dir_rows`, updated asynchronously with image/dir counts.
     dir_note_labels: RefCell<Vec<gtk::Label>>,
     dir_generation: Cell<u64>,
+    /// Debounce counter for live `Mode::Filter` edits so typing fast stays smooth on 30k+ libraries.
+    filter_generation: Cell<u64>,
     /// Text-prompt / filter reply channel.
     reply: RefCell<Option<async_channel::Sender<Option<String>>>>,
     /// Directory-navigator reply channel.
@@ -91,7 +93,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn new(commands: Vec<&'static str>, help_markup: &str) -> Rc<Self> {
+    pub fn new(commands: Vec<&'static str>, help_columns: (&str, &str)) -> Rc<Self> {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .halign(gtk::Align::Center)
@@ -114,8 +116,16 @@ impl Palette {
             .propagate_natural_height(true)
             .child(&list)
             .build();
-        let help = gtk::Label::builder().xalign(0.0).use_markup(true).css_classes(["palette-help"]).build();
-        help.set_markup(help_markup);
+        let help = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(28)
+            .css_classes(["palette-help"])
+            .build();
+        for col in [help_columns.0, help_columns.1] {
+            let label = gtk::Label::builder().xalign(0.0).yalign(0.0).use_markup(true).build();
+            label.set_markup(col);
+            help.append(&label);
+        }
         let hint = gtk::Label::builder().xalign(0.0).css_classes(["palette-hint"]).build();
         let detail = gtk::Label::builder()
             .xalign(0.0)
@@ -153,6 +163,7 @@ impl Palette {
             dir_recent: RefCell::default(),
             dir_note_labels: RefCell::default(),
             dir_generation: Cell::new(0),
+            filter_generation: Cell::new(0),
             reply: RefCell::default(),
             dir_reply: RefCell::default(),
             on_command: RefCell::default(),
@@ -165,7 +176,7 @@ impl Palette {
                 match p.mode.get() {
                     Mode::Commands | Mode::Pick => p.refilter(),
                     Mode::Dir { .. } => p.refresh_dirs(),
-                    Mode::Filter => p.refresh_filter(),
+                    Mode::Filter => p.schedule_refresh_filter(),
                     _ => {}
                 }
             }
@@ -306,6 +317,7 @@ impl Palette {
         self.entry.set_visible(has_entry);
         self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
+        self.root.set_width_request(if mode == Mode::Help { -1 } else { 660 });
         self.detail.set_visible(false);
         self.hint.set_label(match mode {
             Mode::Prompt { complete_dirs: true } => "enter accept · tab complete · esc cancel",
@@ -320,7 +332,7 @@ impl Palette {
             }
             Mode::Pick => "↑↓ pick a line to edit · enter run · esc cancel",
             Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
-            Mode::Help => "any key to close",
+            Mode::Help => "any key to close · : → Open full manual (browser)",
             _ => "",
         });
         self.hint.set_visible(!self.hint.label().is_empty());
@@ -340,6 +352,7 @@ impl Palette {
     pub fn close(&self) {
         self.mode.set(Mode::Closed);
         self.dir_generation.set(self.dir_generation.get() + 1);
+        self.filter_generation.set(self.filter_generation.get() + 1);
         self.reply.take();
         self.dir_reply.take();
         self.on_filter_change.take();
@@ -397,7 +410,21 @@ impl Palette {
 
     // ── faceted live filter ──────────────────────────────────────────────
 
+    fn schedule_refresh_filter(self: &Rc<Self>) {
+        let generation = self.filter_generation.get().wrapping_add(1);
+        self.filter_generation.set(generation);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(45), move || {
+            if let Some(p) = weak.upgrade() {
+                if p.mode.get() == Mode::Filter && p.filter_generation.get() == generation {
+                    p.refresh_filter();
+                }
+            }
+        });
+    }
+
     fn refresh_filter(&self) {
+        self.filter_generation.set(self.filter_generation.get().wrapping_add(1));
         const FACET_MAX: usize = 36;
         let text = self.entry.text().to_string();
         let snapshot = {

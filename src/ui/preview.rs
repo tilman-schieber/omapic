@@ -59,7 +59,6 @@ pub struct Preview {
     info: gtk::Label,
     // Secondary (left-hand A) compare pane
     ref_pane: gtk::Box,
-    ref_sep: gtk::Separator,
     ref_scroller: gtk::ScrolledWindow,
     ref_picture: gtk::Picture,
     ref_face_overlay: gtk::DrawingArea,
@@ -162,16 +161,11 @@ impl Preview {
 
         let (ref_pane, ref_scroller, ref_picture, ref_face_overlay, ref_caption, ref_meta_tags, ref_meta_caption, ref_info) =
             make_pane();
+        ref_pane.add_css_class("compare-ref");
         ref_pane.set_visible(false);
-        let ref_sep = gtk::Separator::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .visible(false)
-            .css_classes(["compare-sep"])
-            .build();
         let (main_pane, scroller, picture, face_overlay, caption, meta_tags, meta_caption, info) = make_pane();
 
         root.append(&ref_pane);
-        root.append(&ref_sep);
         root.append(&main_pane);
 
         let preview = Rc::new(Preview {
@@ -184,7 +178,6 @@ impl Preview {
             meta_caption,
             info,
             ref_pane,
-            ref_sep,
             ref_scroller,
             ref_picture,
             ref_face_overlay,
@@ -463,7 +456,6 @@ impl Preview {
             self.ref_info.set_label("");
             Self::set_meta_display(&self.ref_meta_tags, &self.ref_meta_caption, None);
             self.ref_pane.set_visible(false);
-            self.ref_sep.set_visible(false);
             self.root.set_homogeneous(false);
             self.refresh_main_caption();
             return;
@@ -475,7 +467,6 @@ impl Preview {
             .is_some_and(|s| s.id == shot.id && s.turns == shot.turns);
         self.ref_shot.replace(Some(shot.clone()));
         self.ref_pane.set_visible(true);
-        self.ref_sep.set_visible(true);
         self.root.set_homogeneous(true);
         Self::set_meta_display(&self.ref_meta_tags, &self.ref_meta_caption, shot.meta.as_ref());
         self.ref_face_overlay.queue_draw();

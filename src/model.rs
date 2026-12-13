@@ -25,6 +25,8 @@ pub const MARKED: u8 = WORKSPACES + 2;
 #[derive(Debug, Clone)]
 pub struct ImageEntry {
     pub path: PathBuf,
+    /// Cached lowercased path string so live filtering never allocates per image.
+    pub path_lower: String,
     pub workspace: Option<u8>,
     /// Quarter turns clockwise, shown but not yet written to the file.
     pub rotation: u8,
@@ -34,6 +36,24 @@ pub struct ImageEntry {
     pub removed: bool,
     /// Optional read-only AI metadata (people, tags, caption, face count).
     pub meta: Option<ImageMeta>,
+}
+
+/// All status-bar counts computed in a single linear pass over the session.
+#[derive(Debug, Clone, Default)]
+pub struct ViewCounts {
+    pub total: usize,
+    pub workspaces: [usize; WORKSPACES as usize + 1],
+    pub marked: usize,
+    pub unbinned: usize,
+    pub pending_rotations: usize,
+}
+
+/// Which `ImageItem` GObjects need their workspace/mark/rotation synced.
+#[derive(Debug, Clone)]
+pub enum DirtyItems {
+    None,
+    Some(Vec<ImageId>),
+    All,
 }
 
 /// Sort state of one view. View 0 is "all images", 1..=10 are the
@@ -73,13 +93,21 @@ pub struct Session {
     filter: Query,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// Bumped whenever the visible list (or its order) may have changed.
+    view_version: u64,
+    /// `ImageId`s whose workspace/mark/rotation changed since the last UI sync.
+    dirty_items: Vec<ImageId>,
+    all_items_dirty: bool,
 }
 
 impl Session {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         let images: Vec<ImageEntry> = paths
             .into_iter()
-            .map(|path| ImageEntry { path, workspace: None, rotation: 0, mark: false, removed: false, meta: None })
+            .map(|path| {
+                let path_lower = path.to_string_lossy().to_lowercase();
+                ImageEntry { path, path_lower, workspace: None, rotation: 0, mark: false, removed: false, meta: None }
+            })
             .collect();
         Session {
             natural: (0..images.len()).collect(),
@@ -91,6 +119,35 @@ impl Session {
             filter: Query::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            view_version: 1,
+            dirty_items: Vec::new(),
+            all_items_dirty: true,
+        }
+    }
+
+    pub fn view_version(&self) -> u64 {
+        self.view_version
+    }
+
+    fn mark_view_dirty(&mut self) {
+        self.view_version = self.view_version.wrapping_add(1);
+    }
+
+    fn mark_items_dirty(&mut self, ids: &[ImageId]) {
+        if !self.all_items_dirty {
+            self.dirty_items.extend_from_slice(ids);
+        }
+    }
+
+    pub fn take_dirty_items(&mut self) -> DirtyItems {
+        if self.all_items_dirty {
+            self.all_items_dirty = false;
+            self.dirty_items.clear();
+            DirtyItems::All
+        } else if self.dirty_items.is_empty() {
+            DirtyItems::None
+        } else {
+            DirtyItems::Some(std::mem::take(&mut self.dirty_items))
         }
     }
 
@@ -119,12 +176,15 @@ impl Session {
         self.active = snapshot.active;
         self.selected = snapshot.selected;
         self.anchor = None;
+        self.all_items_dirty = true;
+        self.mark_view_dirty();
     }
 
     /// Remember the state an organizing action is about to change.
     fn checkpoint(&mut self, before: Snapshot) {
         self.undo.push(before);
-        if self.undo.len() > UNDO_DEPTH {
+        let limit = if self.images.len() > 5000 { 40 } else { UNDO_DEPTH };
+        if self.undo.len() > limit {
             self.undo.remove(0);
         }
         self.redo.clear();
@@ -172,16 +232,41 @@ impl Session {
         self.images.iter().filter(|e| !e.removed).count()
     }
 
+    #[cfg(test)]
     pub fn workspace_count(&self, ws: u8) -> usize {
         self.images.iter().filter(|e| !e.removed && e.workspace == Some(ws)).count()
     }
 
+    #[cfg(test)]
     pub fn mark_count(&self) -> usize {
         self.images.iter().filter(|e| !e.removed && e.mark).count()
     }
 
+    #[cfg(test)]
     pub fn unbinned_count(&self) -> usize {
         self.images.iter().filter(|e| !e.removed && e.workspace.is_none()).count()
+    }
+
+    /// Compute all status-bar counters in a single pass.
+    pub fn counts(&self) -> ViewCounts {
+        let mut c = ViewCounts::default();
+        for e in &self.images {
+            if e.removed {
+                continue;
+            }
+            c.total += 1;
+            match e.workspace {
+                Some(ws) if (1..=WORKSPACES).contains(&ws) => c.workspaces[ws as usize] += 1,
+                _ => c.unbinned += 1,
+            }
+            if e.mark {
+                c.marked += 1;
+            }
+            if e.rotation != 0 {
+                c.pending_rotations += 1;
+            }
+        }
+        c
     }
 
     fn in_base_view(&self, view: u8, id: ImageId) -> bool {
@@ -201,7 +286,7 @@ impl Session {
             return false;
         }
         let entry = &self.images[id];
-        self.filter.matches(&entry.path, entry.meta.as_ref())
+        self.filter.matches_lower(&entry.path_lower, entry.meta.as_ref())
     }
 
     pub fn filter(&self) -> &Query {
@@ -216,10 +301,42 @@ impl Session {
     pub fn set_filter(&mut self, query: Query) {
         self.filter = query;
         self.anchor = None;
+        self.mark_view_dirty();
         let visible = self.visible();
         if !self.selected.is_some_and(|id| visible.contains(&id)) {
             self.selected = visible.first().copied();
         }
+    }
+
+    /// Apply `query` and compute co-occurring facets in a single pass over the active view.
+    pub fn set_filter_and_facets(&mut self, query: Query, prioritize: Option<ImageId>) -> (usize, Vec<Facet>) {
+        self.filter = query;
+        self.anchor = None;
+        self.mark_view_dirty();
+        let mut first_visible = None;
+        let mut selected_still_visible = false;
+        let mut matched_metas = Vec::new();
+        for &id in &self.natural {
+            if !self.in_base_view(self.active, id) {
+                continue;
+            }
+            let entry = &self.images[id];
+            if self.filter.matches_lower(&entry.path_lower, entry.meta.as_ref()) {
+                if first_visible.is_none() {
+                    first_visible = Some(id);
+                }
+                if self.selected == Some(id) {
+                    selected_still_visible = true;
+                }
+                matched_metas.push(entry.meta.as_ref());
+            }
+        }
+        if !selected_still_visible {
+            self.selected = first_visible;
+        }
+        let count = matched_metas.len();
+        let prio = prioritize.and_then(|id| self.images.get(id)).and_then(|e| e.meta.as_ref());
+        (count, compute_facets(matched_metas, prio))
     }
 
     pub fn clear_filter(&mut self) {
@@ -233,7 +350,24 @@ impl Session {
         (0..self.images.len()).filter(|&id| self.in_base_view(self.active, id)).count()
     }
 
+    /// Replace AI metadata for all images in the session from a fresh DB lookup (owned, zero-clone).
+    pub fn apply_metadata_owned(&mut self, mut map: HashMap<PathBuf, ImageMeta>) {
+        for entry in &mut self.images {
+            if !entry.removed {
+                entry.meta = map.remove(&entry.path);
+            }
+        }
+        if self.has_filter() {
+            self.mark_view_dirty();
+            let visible = self.visible();
+            if !self.selected.is_some_and(|id| visible.contains(&id)) {
+                self.selected = visible.first().copied();
+            }
+        }
+    }
+
     /// Replace AI metadata for all images in the session from a fresh DB lookup.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_metadata(&mut self, map: &HashMap<PathBuf, ImageMeta>) {
         for entry in &mut self.images {
             if !entry.removed {
@@ -241,6 +375,7 @@ impl Session {
             }
         }
         if self.has_filter() {
+            self.mark_view_dirty();
             let visible = self.visible();
             if !self.selected.is_some_and(|id| visible.contains(&id)) {
                 self.selected = visible.first().copied();
@@ -250,6 +385,7 @@ impl Session {
 
     /// Count how many images in the active view match `query` and return the
     /// co-occurring `@person` / `#tag` facets among those matches.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn facets_for(&self, query: &Query, prioritize: Option<ImageId>) -> (usize, Vec<Facet>) {
         let mut matched_metas = Vec::new();
         for id in 0..self.images.len() {
@@ -257,7 +393,7 @@ impl Session {
                 continue;
             }
             let entry = &self.images[id];
-            if query.matches(&entry.path, entry.meta.as_ref()) {
+            if query.matches_lower(&entry.path_lower, entry.meta.as_ref()) {
                 matched_metas.push(entry.meta.as_ref());
             }
         }
@@ -298,6 +434,7 @@ impl Session {
             && order.iter().all(|&id| id < seen.len() && !std::mem::replace(&mut seen[id], true));
         if complete {
             self.natural = order;
+            self.mark_view_dirty();
         }
     }
 
@@ -312,6 +449,7 @@ impl Session {
         }
         self.active = view;
         self.anchor = None;
+        self.mark_view_dirty();
         let visible = self.visible();
         if !self.selected.is_some_and(|id| visible.contains(&id)) {
             self.selected = visible.first().copied();
@@ -327,9 +465,10 @@ impl Session {
             return;
         }
         self.checkpoint(self.snapshot());
-        for id in ids {
+        for &id in &ids {
             self.images[id].rotation = (self.images[id].rotation + turns) % 4;
         }
+        self.mark_items_dirty(&ids);
     }
 
     pub fn pending_rotations(&self) -> usize {
@@ -389,9 +528,10 @@ impl Session {
     /// anchor and selection, or just the selected image.
     pub fn selection(&self) -> Vec<ImageId> {
         let Some(selected) = self.selected else { return Vec::new() };
+        let Some(anchor) = self.anchor else { return vec![selected] };
         let visible = self.visible();
         let position = |id| visible.iter().position(|&x| x == id);
-        match (self.anchor.and_then(position), position(selected)) {
+        match (position(anchor), position(selected)) {
             (Some(a), Some(b)) => visible[a.min(b)..=a.max(b)].to_vec(),
             _ => vec![selected],
         }
@@ -429,7 +569,7 @@ impl Session {
             return;
         }
         self.checkpoint(self.snapshot());
-        let before = self.visible();
+        let before = (self.active != 0).then(|| self.visible());
         for &id in &ids {
             if let Some(old) = std::mem::replace(&mut self.images[id].workspace, ws) {
                 self.views[old as usize].explicit_order.retain(|&x| x != id);
@@ -441,7 +581,11 @@ impl Session {
                 }
             }
         }
-        self.reselect(&before, &ids);
+        self.mark_items_dirty(&ids);
+        if let Some(before) = before {
+            self.mark_view_dirty();
+            self.reselect(&before, &ids);
+        }
     }
 
     /// If the selected image just left the view (`before`: the view as it
@@ -463,7 +607,7 @@ impl Session {
         }
         let mark = !ids.iter().all(|&id| self.images[id].mark);
         self.checkpoint(self.snapshot());
-        let before = self.visible();
+        let before = (self.active == MARKED).then(|| self.visible());
         for &id in &ids {
             self.images[id].mark = mark;
             let order = &mut self.views[MARKED as usize].explicit_order;
@@ -473,7 +617,11 @@ impl Session {
             }
         }
         self.anchor = None;
-        self.reselect(&before, &ids);
+        self.mark_items_dirty(&ids);
+        if let Some(before) = before {
+            self.mark_view_dirty();
+            self.reselect(&before, &ids);
+        }
     }
 
     pub fn toggle_manual_sort(&mut self) -> bool {
@@ -484,6 +632,7 @@ impl Session {
         } else {
             self.views[self.active as usize].manual_sort_enabled = false;
         }
+        self.mark_view_dirty();
         enabled
     }
 
@@ -515,6 +664,7 @@ impl Session {
         order.remove(from);
         order.insert(to, id);
         self.views[self.active as usize].explicit_order = order;
+        self.mark_view_dirty();
         true
     }
 
@@ -532,16 +682,23 @@ impl Session {
     /// New files join the session: unbinned, at the end of the natural order.
     pub fn add(&mut self, paths: Vec<PathBuf>) -> Vec<ImageId> {
         let first = self.images.len();
+        self.images.reserve(paths.len());
+        self.natural.reserve(paths.len());
         for path in paths {
+            let path_lower = path.to_string_lossy().to_lowercase();
             self.natural.push(self.images.len());
             self.images.push(ImageEntry {
                 path,
+                path_lower,
                 workspace: None,
                 rotation: 0,
                 mark: false,
                 removed: false,
                 meta: None,
             });
+        }
+        if self.images.len() > first {
+            self.mark_view_dirty();
         }
         (first..self.images.len()).collect()
     }
@@ -557,6 +714,8 @@ impl Session {
                     self.images[id].mark = true;
                     self.views[MARKED as usize].explicit_order.push(id);
                 }
+                self.mark_items_dirty(ids);
+                self.mark_view_dirty();
             }
             _ => {}
         }
@@ -565,11 +724,12 @@ impl Session {
     /// What would be lost by starting over, e.g. "12 binned, 3 marked".
     /// `None` if the session holds no organizing work.
     pub fn work_summary(&self) -> Option<String> {
-        let present = || self.images.iter().filter(|e| !e.removed);
+        let c = self.counts();
+        let binned = c.total.saturating_sub(c.unbinned);
         let counts = [
-            (present().filter(|e| e.workspace.is_some()).count(), "binned"),
-            (present().filter(|e| e.mark).count(), "marked"),
-            (present().filter(|e| e.rotation != 0).count(), "rotated"),
+            (binned, "binned"),
+            (c.marked, "marked"),
+            (c.pending_rotations, "rotated"),
             (self.views.iter().filter(|v| v.manual_sort_enabled).count(), "arranged by hand"),
         ];
         let parts: Vec<String> =
@@ -580,6 +740,11 @@ impl Session {
     /// Start over with other images: everything so far is reclaimed, along with
     /// all bins, marks, orders and the undo history.
     pub fn replace(&mut self, paths: Vec<PathBuf>) -> Vec<ImageId> {
+        self.replace_with_meta(paths.into_iter().map(|p| (p, None)).collect())
+    }
+
+    /// Start over with pre-loaded `(path, meta)` pairs (used for fast library opening).
+    pub fn replace_with_meta(&mut self, entries: Vec<(PathBuf, Option<ImageMeta>)>) -> Vec<ImageId> {
         self.images.clear();
         self.natural.clear();
         self.views.iter_mut().for_each(|view| *view = Workspace::default());
@@ -588,14 +753,34 @@ impl Session {
         self.active = 0;
         self.anchor = None;
         self.filter = Query::default();
-        let ids = self.add(paths);
+        self.images.reserve(entries.len());
+        self.natural.reserve(entries.len());
+        for (idx, (path, meta)) in entries.into_iter().enumerate() {
+            let path_lower = path.to_string_lossy().to_lowercase();
+            self.natural.push(idx);
+            self.images.push(ImageEntry {
+                path,
+                path_lower,
+                workspace: None,
+                rotation: 0,
+                mark: false,
+                removed: false,
+                meta,
+            });
+        }
+        let ids: Vec<ImageId> = (0..self.images.len()).collect();
         self.selected = ids.first().copied();
+        self.all_items_dirty = true;
+        self.mark_view_dirty();
         ids
     }
 
     /// The files behind `ids` no longer exist. Not an undo step: undo never
     /// brings files back, and a removed image stays hidden in every state.
     pub fn remove(&mut self, ids: &[ImageId]) {
+        if ids.is_empty() {
+            return;
+        }
         let before = self.visible();
         for &id in ids {
             if let Some(entry) = self.images.get_mut(id) {
@@ -603,6 +788,7 @@ impl Session {
             }
         }
         self.anchor = None;
+        self.mark_view_dirty();
         if self.selected.is_some_and(|id| self.images[id].removed) {
             let after = self.visible();
             let first = before.iter().position(|id| ids.contains(id)).unwrap_or(0);
@@ -613,7 +799,11 @@ impl Session {
     /// Record that a file now lives elsewhere (after an explicit move/rename).
     pub fn set_path(&mut self, id: ImageId, path: PathBuf) {
         if let Some(e) = self.images.get_mut(id) {
+            e.path_lower = path.to_string_lossy().to_lowercase();
             e.path = path;
+            if self.has_filter() {
+                self.mark_view_dirty();
+            }
         }
     }
 }
@@ -1043,5 +1233,62 @@ mod tests {
         // Clearing filter brings everything back
         s.clear_filter();
         assert_eq!(s.visible(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn large_library_30k_fast_paths() {
+        const N: usize = 30_000;
+        let entries: Vec<(PathBuf, Option<ImageMeta>)> = (0..N)
+            .map(|i| {
+                let mut people = Vec::new();
+                if i % 5 == 0 {
+                    people.push("alice".into());
+                }
+                if i % 15 == 0 {
+                    people.push("bob".into());
+                }
+                let loc = if i % 3 == 0 { "rio de janeiro, brazil" } else { "munich, bavaria, germany" };
+                (
+                    PathBuf::from(format!("/mnt/Data/Bilder/2026/2026-04/IMG_{i:05}.jpg")),
+                    Some(ImageMeta {
+                        people,
+                        tags: vec![if i % 2 == 0 { "beach".into() } else { "portrait".into() }],
+                        location: loc.into(),
+                        location_lower: loc.into(),
+                        mtime: Some(1_700_000_000 + i as i64),
+                        face_count: if i % 5 == 0 { 1 } else { 0 },
+                        ..ImageMeta::default()
+                    }),
+                )
+            })
+            .collect();
+        let mut s = Session::new(Vec::new());
+        s.replace_with_meta(entries);
+        assert!(matches!(s.take_dirty_items(), DirtyItems::All));
+        assert!(matches!(s.take_dirty_items(), DirtyItems::None));
+
+        // Pure cursor movement must not bump `view_version` or dirty items
+        let v0 = s.view_version();
+        s.select(Some(15_000));
+        assert_eq!(s.view_version(), v0);
+        assert!(matches!(s.take_dirty_items(), DirtyItems::None));
+        assert_eq!(s.selection(), vec![15_000]);
+
+        // Binning 1 photo in `all` view only dirties that single item, not all 30k
+        s.assign_selection(Some(1));
+        match s.take_dirty_items() {
+            DirtyItems::Some(ids) => assert_eq!(ids, vec![15_000]),
+            other => panic!("expected DirtyItems::Some([15000]), got {other:?}"),
+        }
+        let counts = s.counts();
+        assert_eq!(counts.total, N);
+        assert_eq!(counts.workspaces[1], 1);
+        assert_eq!(counts.unbinned, N - 1);
+
+        // Single-pass filter + facets over 30k photos
+        let (matched, facets) = s.set_filter_and_facets(Query::parse("@alice loc:rio #beach"), None);
+        assert_eq!(matched, N / 30); // divisible by 5, 3, and 2
+        assert!(facets.iter().any(|f| f.sigil == '@' && f.name == "bob" && f.count == N / 30));
+        assert!(facets.iter().any(|f| f.sigil == 'L' && f.name == "rio de janeiro" && f.count == N / 30));
     }
 }

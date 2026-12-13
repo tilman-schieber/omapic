@@ -49,6 +49,8 @@ pub struct PersonCluster {
     pub unnamed: bool,
     pub photo_count: usize,
     pub samples: Vec<FaceSample>,
+    /// Closest already-named person by ArcFace centroid cosine similarity (unnamed clusters only).
+    pub suggested: Option<(String, f32)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -65,6 +67,8 @@ pub struct ImageMeta {
     pub location: String,
     /// Lowercased location for fast query matching.
     pub location_lower: String,
+    /// File modification timestamp from SQLite (Unix seconds), for disk-free sorting.
+    pub mtime: Option<i64>,
     /// Total detected faces (including unnamed faces) above `MIN_CONFIDENCE`.
     pub face_count: usize,
     /// Detected face boxes (when stored with coordinates by `omapicd`).
@@ -134,22 +138,48 @@ fn open_readonly(db_path: &Path) -> Option<Connection> {
     Some(conn)
 }
 
-/// Load metadata for `paths` from `db_path` in batches. Blocking.
+/// Fast O(1) check whether `db_path` exists and contains at least one indexed image.
+pub fn has_indexed_images(db_path: &Path) -> bool {
+    let Some(conn) = open_readonly(db_path) else {
+        return false;
+    };
+    conn.query_row("SELECT 1 FROM images LIMIT 1", [], |r| r.get::<_, i64>(0)).is_ok()
+}
+
+/// Load metadata for `paths` from `db_path`. Blocking.
+/// Automatically switches to a 3-query full-table scan for large sessions (>2000 paths).
 pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, ImageMeta> {
-    let mut out = HashMap::new();
     if paths.is_empty() {
-        return out;
+        return HashMap::new();
     }
+    if paths.len() > 2000 {
+        let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        if let Ok(entries) = load_library(db_path) {
+            let mut out = HashMap::with_capacity(wanted.len().min(entries.len()));
+            for (path, meta) in entries {
+                if wanted.contains(path.as_path()) {
+                    out.insert(path, meta);
+                }
+            }
+            return out;
+        }
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
     let Some(conn) = open_readonly(db_path) else {
         return out;
     };
 
     let has_loc = has_column(&conn, "images", "location");
+    let has_mtime = has_column(&conn, "images", "mtime");
     const CHUNK: usize = 400;
     for chunk in paths.chunks(CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let loc_expr = if has_loc { "COALESCE(location, '')" } else { "''" };
-        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr} FROM images WHERE path IN ({placeholders})");
+        let mtime_expr = if has_mtime { "mtime" } else { "NULL" };
+        let sql = format!(
+            "SELECT id, path, COALESCE(caption, ''), {loc_expr}, {mtime_expr} FROM images WHERE path IN ({placeholders})"
+        );
         let Ok(mut stmt) = conn.prepare(&sql) else { return out };
         let path_strs: Vec<String> = chunk.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let Ok(rows) = stmt.query_map(params_from_iter(path_strs.iter()), |row| {
@@ -158,6 +188,7 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         }) else {
             return out;
@@ -165,13 +196,13 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
 
         let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
         for row in rows.flatten() {
-            let (id, path_str, caption, location) = row;
+            let (id, path_str, caption, location, mtime) = row;
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
             let location_lower = location.to_lowercase();
             out.insert(
                 path.clone(),
-                ImageMeta { caption, caption_lower, location, location_lower, ..ImageMeta::default() },
+                ImageMeta { caption, caption_lower, location, location_lower, mtime, ..ImageMeta::default() },
             );
             id_to_path.insert(id, path);
         }
@@ -285,17 +316,25 @@ fn finalize_map(out: &mut HashMap<PathBuf, ImageMeta>) {
     }
 }
 
-/// Search the entire indexed SQLite library for images matching `query`. Blocking.
-pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, String> {
+/// Load the entire indexed library in 3 single SQLite scans, ordered newest-first.
+/// Does not touch the filesystem (`stat`) so 30k–100k libraries load in ~150–300 ms.
+pub fn load_library(db_path: &Path) -> Result<Vec<(PathBuf, ImageMeta)>, String> {
     let conn = open_readonly(db_path)
         .ok_or_else(|| format!("no AI index database at {}", cli::short_path(db_path)))?;
 
-    let mut all: HashMap<PathBuf, ImageMeta> = HashMap::new();
-    let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
+    let mut entries: Vec<(PathBuf, ImageMeta)> = Vec::new();
+    let mut id_to_idx: HashMap<i64, usize> = HashMap::new();
 
     {
         let loc_expr = if has_column(&conn, "images", "location") { "COALESCE(location, '')" } else { "''" };
-        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr} FROM images");
+        let has_mtime = has_column(&conn, "images", "mtime");
+        let mtime_expr = if has_mtime { "mtime" } else { "NULL" };
+        let order_sql = if has_mtime {
+            "ORDER BY COALESCE(mtime, 0) DESC, path DESC"
+        } else {
+            "ORDER BY path DESC"
+        };
+        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr}, {mtime_expr} FROM images {order_sql}");
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("cannot read index: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -304,23 +343,25 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })
             .map_err(|e| format!("cannot query index: {e}"))?;
         for row in rows.flatten() {
-            let (id, path_str, caption, location) = row;
+            let (id, path_str, caption, location, mtime) = row;
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
             let location_lower = location.to_lowercase();
-            all.insert(
-                path.clone(),
-                ImageMeta { caption, caption_lower, location, location_lower, ..ImageMeta::default() },
-            );
-            id_to_path.insert(id, path);
+            let idx = entries.len();
+            entries.push((
+                path,
+                ImageMeta { caption, caption_lower, location, location_lower, mtime, ..ImageMeta::default() },
+            ));
+            id_to_idx.insert(id, idx);
         }
     }
 
-    if !id_to_path.is_empty() {
+    if !id_to_idx.is_empty() {
         let tag_sql = format!(
             "SELECT it.image_id, t.name \
              FROM image_tags it \
@@ -330,12 +371,10 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
         if let Ok(mut stmt) = conn.prepare(&tag_sql) {
             if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))) {
                 for (img_id, name) in rows.flatten() {
-                    if let Some(path) = id_to_path.get(&img_id) {
-                        if let Some(meta) = all.get_mut(path) {
-                            let norm = name.trim().to_lowercase();
-                            if !norm.is_empty() {
-                                meta.tags.push(norm);
-                            }
+                    if let Some(&idx) = id_to_idx.get(&img_id) {
+                        let norm = name.trim().to_lowercase();
+                        if !norm.is_empty() {
+                            entries[idx].1.tags.push(norm);
                         }
                     }
                 }
@@ -352,22 +391,41 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
             "p.name"
         };
         let face_sql = format!(
-            "SELECT f.image_id, {ignored_expr} \
+            "SELECT f.id, f.image_id, {ignored_expr}, f.x, f.y, f.w, f.h \
              FROM image_faces f \
              LEFT JOIN people p ON p.id = f.person_id \
              WHERE COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter}"
         );
         if let Ok(mut stmt) = conn.prepare(&face_sql) {
-            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))) {
-                for (img_id, person) in rows.flatten() {
-                    if let Some(path) = id_to_path.get(&img_id) {
-                        if let Some(meta) = all.get_mut(path) {
-                            meta.face_count += 1;
-                            if let Some(name) = person {
-                                let norm = name.trim().to_lowercase();
-                                if !norm.is_empty() {
-                                    meta.people.push(norm);
-                                }
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, Option<f64>>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                ))
+            }) {
+                for (face_id, img_id, person, x, y, w, h) in rows.flatten() {
+                    if let Some(&idx) = id_to_idx.get(&img_id) {
+                        let meta = &mut entries[idx].1;
+                        meta.face_count += 1;
+                        let norm = person.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+                        if let Some(ref name) = norm {
+                            meta.people.push(name.clone());
+                        }
+                        if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+                            if w > 0.0 && h > 0.0 {
+                                meta.faces.push(FaceBox {
+                                    id: face_id,
+                                    x: x as f32,
+                                    y: y as f32,
+                                    w: w as f32,
+                                    h: h as f32,
+                                    person: norm,
+                                });
                             }
                         }
                     }
@@ -376,17 +434,30 @@ pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, Str
         }
     }
 
-    finalize_map(&mut all);
-
-    let mut matched: Vec<PathBuf> = all
-        .iter()
-        .filter(|(path, meta)| query.matches(path, Some(meta)) && path.is_file())
-        .map(|(path, _)| path.clone())
-        .collect();
-    matched.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-    if matched.len() > cli::TREE_LIMIT {
-        matched.truncate(cli::TREE_LIMIT);
+    for (_, meta) in &mut entries {
+        meta.people.sort();
+        meta.people.dedup();
+        meta.tags.sort();
+        meta.tags.dedup();
     }
+    Ok(entries)
+}
+
+/// Search the entire indexed library, returning matching `(path, meta)` newest-first.
+pub fn search_library_with_meta(db_path: &Path, query: &Query) -> Result<Vec<(PathBuf, ImageMeta)>, String> {
+    let entries = load_library(db_path)?;
+    if query.is_empty() {
+        return Ok(entries);
+    }
+    Ok(entries.into_iter().filter(|(path, meta)| query.matches(path, Some(meta))).collect())
+}
+
+/// Search the entire indexed SQLite library for images matching `query`. Blocking.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn search_library(db_path: &Path, query: &Query) -> Result<Vec<PathBuf>, String> {
+    let entries = search_library_with_meta(db_path, query)?;
+    let mut matched: Vec<PathBuf> = entries.into_iter().map(|(p, _)| p).collect();
+    matched.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     Ok(matched)
 }
 
@@ -463,7 +534,7 @@ pub fn compute_facets<'a>(
 ) -> Vec<Facet> {
     let mut people: HashMap<&'a str, usize> = HashMap::new();
     let mut tags: HashMap<&'a str, usize> = HashMap::new();
-    let mut locs: HashMap<String, usize> = HashMap::new();
+    let mut locs: HashMap<&'a str, usize> = HashMap::new();
     for meta in metas.into_iter().flatten() {
         for p in &meta.people {
             *people.entry(p.as_str()).or_insert(0) += 1;
@@ -472,10 +543,15 @@ pub fn compute_facets<'a>(
             *tags.entry(t.as_str()).or_insert(0) += 1;
         }
         if !meta.location_lower.is_empty() {
-            let mut seen_parts = std::collections::HashSet::new();
+            let mut seen = [""; 6];
+            let mut seen_len = 0usize;
             for part in meta.location_lower.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if seen_parts.insert(part) {
-                    *locs.entry(part.to_string()).or_insert(0) += 1;
+                if !seen[..seen_len].contains(&part) {
+                    if seen_len < seen.len() {
+                        seen[seen_len] = part;
+                        seen_len += 1;
+                    }
+                    *locs.entry(part).or_insert(0) += 1;
                 }
             }
         }
@@ -490,8 +566,8 @@ pub fn compute_facets<'a>(
         out.push(Facet { sigil: '#', name: name.to_string(), count, from_selected });
     }
     for (name, count) in locs {
-        let from_selected = prioritize.is_some_and(|m| m.location_lower.contains(&name));
-        out.push(Facet { sigil: 'L', name, count, from_selected });
+        let from_selected = prioritize.is_some_and(|m| m.location_lower.contains(name));
+        out.push(Facet { sigil: 'L', name: name.to_string(), count, from_selected });
     }
     out.sort_by(|a, b| {
         b.from_selected
@@ -519,8 +595,10 @@ pub fn load_clusters(db_path: &Path) -> Result<Vec<PersonCluster>, String> {
         ""
     };
 
+    let has_centroid = has_column(&conn, "people", "centroid");
+    let centroid_expr = if has_centroid { "p.centroid" } else { "NULL" };
     let sql = format!(
-        "SELECT p.id, p.name, COUNT(DISTINCT f.image_id) AS cnt \
+        "SELECT p.id, p.name, COUNT(DISTINCT f.image_id) AS cnt, {centroid_expr} \
          FROM people p \
          JOIN image_faces f ON f.person_id = p.id \
            AND COALESCE(f.confidence, 1.0) >= {MIN_CONFIDENCE} {not_face_filter} \
@@ -529,13 +607,27 @@ pub fn load_clusters(db_path: &Path) -> Result<Vec<PersonCluster>, String> {
          HAVING cnt > 0 \
          ORDER BY (p.name LIKE 'person_%') DESC, cnt DESC, p.name ASC"
     );
-    let people: Vec<(i64, String, usize)> = {
+    let people: Vec<(i64, String, usize, Option<Vec<u8>>)> = {
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("read clusters: {e}"))?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|e| format!("query clusters: {e}"))?
             .flatten()
             .collect()
     };
+
+    // Pre-decode named people centroids so unnamed clusters can surface their closest match.
+    const MIN_SUGGEST_SIM: f32 = 0.35;
+    let named_centroids: Vec<(String, Vec<f32>)> = people
+        .iter()
+        .filter_map(|(_, name, _, blob)| {
+            let norm = name.to_lowercase();
+            if norm.starts_with("person_") {
+                return None;
+            }
+            let emb = decode_embedding(blob.as_deref()?)?;
+            Some((norm, emb))
+        })
+        .collect();
 
     let sample_sql = format!(
         "SELECT i.path, f.x, f.y, f.w, f.h \
@@ -550,7 +642,7 @@ pub fn load_clusters(db_path: &Path) -> Result<Vec<PersonCluster>, String> {
     let mut sample_stmt = conn.prepare(&sample_sql).map_err(|e| format!("sample query: {e}"))?;
 
     let mut out = Vec::with_capacity(people.len());
-    for (pid, name, photo_count) in people {
+    for (pid, name, photo_count, blob) in people {
         let mut samples = Vec::new();
         let mut seen_paths = std::collections::HashSet::new();
         if let Ok(rows) = sample_stmt.query_map([pid], |r| {
@@ -574,10 +666,46 @@ pub fn load_clusters(db_path: &Path) -> Result<Vec<PersonCluster>, String> {
         if !samples.is_empty() {
             let norm = name.to_lowercase();
             let unnamed = norm.starts_with("person_");
-            out.push(PersonCluster { name: norm, unnamed, photo_count, samples });
+            let suggested = if unnamed && !named_centroids.is_empty() {
+                blob.as_deref()
+                    .and_then(decode_embedding)
+                    .and_then(|emb| {
+                        named_centroids
+                            .iter()
+                            .map(|(n, c)| (n, cosine(&emb, c)))
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                            .filter(|(_, sim)| *sim >= MIN_SUGGEST_SIM)
+                            .map(|(n, sim)| (n.clone(), sim))
+                    })
+            } else {
+                None
+            };
+            out.push(PersonCluster { name: norm, unnamed, photo_count, samples, suggested });
         }
     }
     Ok(out)
+}
+
+fn decode_embedding(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut v: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm <= 1e-6 {
+        return None;
+    }
+    for x in &mut v {
+        *x /= norm;
+    }
+    Some(v)
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Decode `path` and return a padded square face crop scaled to `size x size`. Blocking.

@@ -82,7 +82,7 @@ gridview.grid > child:selected .name { color: @om_foreground; }
 .preview.enlarged .meta-tags { padding: 3px 10px 0 10px; }
 .preview.enlarged .meta-caption { padding: 2px 10px 2px 10px; }
 .preview.enlarged .info { padding-bottom: 4px; }
-.compare-sep { min-width: 1px; background: @om_lighter_background; }
+.compare-ref { border-right: 1px solid @om_lighter_background; }
 
 /* ── status line ──────────────────────────────────────── */
 
@@ -97,8 +97,16 @@ gridview.grid > child:selected .name { color: @om_foreground; }
 .status .ws.active { color: @om_background; background: @om_accent; font-weight: bold; }
 .status .ws.filter-pill { color: @om_accent; border: 1px solid @om_accent; }
 .status .ws.filter-pill:hover { color: @om_background; background: @om_accent; }
-.status .folder { color: @om_muted; }
-.status .folder:hover { color: @om_foreground; }
+.status .source {
+  padding: 0 7px;
+  font-weight: bold;
+  color: @om_foreground;
+  background: @om_lighter_background;
+}
+.status .source.library { color: @om_accent; }
+.status .source.cluster { color: @om_background; background: @om_accent; }
+.status .source:hover { background: @om_selection; color: @om_accent; }
+.status .source-sep { color: @om_muted; }
 .status .info.manual { color: @om_foreground; }
 .status .message { color: @om_foreground; }
 .status .message.error { color: @om_red; }

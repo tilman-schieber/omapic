@@ -85,20 +85,27 @@ impl Query {
 
     pub fn matches(&self, path: &Path, meta: Option<&ImageMeta>) -> bool {
         let Some(expr) = &self.expr else { return true };
-        eval(expr, path, meta)
+        let path_lower = path.to_string_lossy().to_lowercase();
+        eval(expr, &path_lower, meta)
+    }
+
+    /// Zero-allocation matcher when the caller already cached `path_lower`.
+    pub fn matches_lower(&self, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
+        let Some(expr) = &self.expr else { return true };
+        eval(expr, path_lower, meta)
     }
 }
 
-fn eval(expr: &Expr, path: &Path, meta: Option<&ImageMeta>) -> bool {
+fn eval(expr: &Expr, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
     match expr {
-        Expr::Atom(atom) => eval_atom(atom, path, meta),
-        Expr::Not(inner) => !eval(inner, path, meta),
-        Expr::And(terms) => terms.iter().all(|e| eval(e, path, meta)),
-        Expr::Or(terms) => terms.iter().any(|e| eval(e, path, meta)),
+        Expr::Atom(atom) => eval_atom(atom, path_lower, meta),
+        Expr::Not(inner) => !eval(inner, path_lower, meta),
+        Expr::And(terms) => terms.iter().all(|e| eval(e, path_lower, meta)),
+        Expr::Or(terms) => terms.iter().any(|e| eval(e, path_lower, meta)),
     }
 }
 
-fn eval_atom(atom: &Atom, path: &Path, meta: Option<&ImageMeta>) -> bool {
+fn eval_atom(atom: &Atom, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
     match atom {
         Atom::Any(needle) => {
             if let Some(m) = meta {
@@ -110,13 +117,13 @@ fn eval_atom(atom: &Atom, path: &Path, meta: Option<&ImageMeta>) -> bool {
                     return true;
                 }
             }
-            path.to_string_lossy().to_lowercase().contains(needle)
+            path_lower.contains(needle)
         }
         Atom::Person(needle) => meta.is_some_and(|m| m.people.iter().any(|p| p.contains(needle))),
         Atom::Tag(needle) => meta.is_some_and(|m| m.tags.iter().any(|t| t.contains(needle))),
         Atom::Caption(needle) => meta.is_some_and(|m| m.caption_lower.contains(needle)),
         Atom::Location(needle) => meta.is_some_and(|m| m.location_lower.contains(needle)),
-        Atom::Path(needle) => path.to_string_lossy().to_lowercase().contains(needle),
+        Atom::Path(needle) => path_lower.contains(needle),
         Atom::Faces(range) => meta.is_some_and(|m| range.matches(m.face_count)),
         Atom::Tagged(want) => meta.is_some() == *want,
     }
@@ -521,6 +528,7 @@ mod tests {
             caption_lower: caption.to_lowercase(),
             location: "Munich, Bavaria, Germany".into(),
             location_lower: "munich, bavaria, germany".into(),
+            mtime: None,
             face_count: faces,
             faces: Vec::new(),
         }
