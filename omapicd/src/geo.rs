@@ -312,6 +312,54 @@ fn civil_to_unix(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> i64 {
     days * 86_400 + i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss)
 }
 
+/// Split a naive local-time Unix timestamp into `(year, month, day, weekday 0=Mon)`.
+fn unix_civil(ts: i64) -> (i32, u32, u32, u32) {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (yoe + era * 400 + i64::from(m <= 2)) as i32;
+    // 1970-01-01 was a Thursday (index 3 with Monday = 0).
+    let wd = (days + 3).rem_euclid(7) as u32;
+    (y, m, d, wd)
+}
+
+/// Human-readable capture time for the VLM prompt, e.g.
+/// `Saturday 2026-12-05, 16:09 local time (late afternoon, winter)`.
+/// `with_time = false` when only the day is trustworthy.
+pub fn describe_taken_at(ts: i64, with_time: bool) -> String {
+    const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let (y, m, d, wd) = unix_civil(ts);
+    let season = match m {
+        12 | 1 | 2 => "winter",
+        3..=5 => "spring",
+        6..=8 => "summer",
+        _ => "autumn",
+    };
+    let date = format!("{} {y:04}-{m:02}-{d:02}", WEEKDAYS[wd as usize]);
+    if !with_time {
+        return format!("{date} ({season})");
+    }
+    let secs = ts.rem_euclid(86_400);
+    let (hh, mm) = (secs / 3600, (secs % 3600) / 60);
+    let part = match hh {
+        5..=7 => "early morning",
+        8..=10 => "morning",
+        11..=13 => "midday",
+        14..=15 => "afternoon",
+        16..=17 => "late afternoon",
+        18..=20 => "evening",
+        21..=23 => "night",
+        _ => "late night",
+    };
+    format!("{date}, {hh:02}:{mm:02} local time ({part}, {season})")
+}
+
 fn unix_year(ts: i64) -> i32 {
     let z = ts.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
@@ -495,6 +543,15 @@ fn country_name(code: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_capture_time_for_prompt() {
+        let ts = civil_to_unix(2026, 12, 5, 16, 9, 22);
+        assert_eq!(describe_taken_at(ts, true), "Saturday 2026-12-05, 16:09 local time (late afternoon, winter)");
+        assert_eq!(describe_taken_at(ts, false), "Saturday 2026-12-05 (winter)");
+        let ts = civil_to_unix(2024, 2, 29, 6, 30, 0);
+        assert_eq!(describe_taken_at(ts, true), "Thursday 2024-02-29, 06:30 local time (early morning, winter)");
+    }
 
     #[test]
     fn reverse_geocodes_known_city() {

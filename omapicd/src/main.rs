@@ -15,6 +15,7 @@ use clap::{Parser, Subcommand};
 use crate::db::{Db, default_db_path};
 use crate::models::ModelPaths;
 use crate::pipeline::RunOptions;
+use crate::vlm::Backend;
 
 #[derive(Parser)]
 #[command(name = "omapicd", about = "Background AI tagging & facial recognition daemon for omapic")]
@@ -55,12 +56,18 @@ enum Cmd {
         /// Remove index rows for files that no longer exist on disk
         #[arg(long)]
         prune: bool,
-        /// Ollama VLM model name (default: qwen3-vl:8b-instruct or $OMAPICD_MODEL)
+        /// VLM model name (ollama default: qwen3-vl:8b-instruct or $OMAPICD_MODEL; claude default: claude-haiku-5-5)
         #[arg(long)]
         model: Option<String>,
         /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
         #[arg(long)]
         ollama_url: Option<String>,
+        /// Stage 2 backend: ollama (local) or claude (Anthropic API, needs $ANTHROPIC_API_KEY); default $OMAPICD_BACKEND or ollama
+        #[arg(long, value_enum)]
+        backend: Option<Backend>,
+        /// Parallel Stage 2 requests (default: 1 for ollama, 8 for claude)
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Continuously watch folders with inotify and index new photos in the background
     Watch {
@@ -73,12 +80,15 @@ enum Cmd {
         /// Force CPU execution for ONNX Runtime (disable CUDA)
         #[arg(long)]
         cpu: bool,
-        /// Ollama VLM model name (default: qwen3-vl:8b-instruct or $OMAPICD_MODEL)
+        /// VLM model name (ollama default: qwen3-vl:8b-instruct or $OMAPICD_MODEL; claude default: claude-haiku-5-5)
         #[arg(long)]
         model: Option<String>,
         /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
         #[arg(long)]
         ollama_url: Option<String>,
+        /// Stage 2 backend: ollama (local) or claude (Anthropic API, needs $ANTHROPIC_API_KEY); default $OMAPICD_BACKEND or ollama
+        #[arg(long, value_enum)]
+        backend: Option<Backend>,
     },
     /// Show index statistics (image counts, stages, people, tags, rejections)
     Status,
@@ -191,14 +201,14 @@ fn run(cli: Cli) -> Result<(), String> {
 
     match cli.command {
         Cmd::Models { action: ModelsCmd::Pull } => models::pull_all(&model_paths),
-        Cmd::Scan { dirs, fast, retag_vlm, cpu, prune, model, ollama_url } => {
+        Cmd::Scan { dirs, fast, retag_vlm, cpu, prune, model, ollama_url, backend, jobs } => {
             let mut db = Db::open(&db_path)?;
-            let opts = RunOptions { fast_only: fast, retag_vlm, use_cuda: !cpu, prune, ollama_url, vlm_model: model };
+            let opts = RunOptions { fast_only: fast, retag_vlm, use_cuda: !cpu, prune, ollama_url, vlm_model: model, backend: Backend::resolve(backend)?, jobs };
             pipeline::scan(&mut db, &model_paths, &dirs, &opts)
         }
-        Cmd::Watch { dirs, fast, cpu, model, ollama_url } => {
+        Cmd::Watch { dirs, fast, cpu, model, ollama_url, backend } => {
             let mut db = Db::open(&db_path)?;
-            let opts = RunOptions { fast_only: fast, retag_vlm: false, use_cuda: !cpu, prune: false, ollama_url, vlm_model: model };
+            let opts = RunOptions { fast_only: fast, retag_vlm: false, use_cuda: !cpu, prune: false, ollama_url, vlm_model: model, backend: Backend::resolve(backend)?, jobs: None };
             pipeline::watch(&mut db, &model_paths, &dirs, &opts)
         }
         Cmd::Status => {

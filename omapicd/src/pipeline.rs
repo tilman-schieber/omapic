@@ -1,12 +1,13 @@
 //! Two-stage indexing pipeline (batch `scan` and continuous `watch`).
 //!
 //! Stage 1 (fast ONNX): SCRFD face detection + ArcFace embeddings + SigLIP tags + clustering.
-//! Stage 2 (rich VLM):  Local Ollama vision model captions + open-ended tags.
+//! Stage 2 (rich VLM):  Ollama or Claude vision model captions + open-ended tags.
 
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use crate::faces::FacePipeline;
 use crate::geo;
 use crate::models::ModelPaths;
 use crate::siglip::SiglipTagger;
-use crate::vlm::VlmClient;
+use crate::vlm::{Backend, VlmClient, VlmContext};
 
 const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "tif", "tiff", "bmp"];
 
@@ -30,6 +31,9 @@ pub struct RunOptions {
     pub prune: bool,
     pub ollama_url: Option<String>,
     pub vlm_model: Option<String>,
+    pub backend: Backend,
+    /// Parallel Stage 2 requests (default depends on backend).
+    pub jobs: Option<usize>,
 }
 
 pub fn is_supported_image(path: &Path) -> bool {
@@ -183,10 +187,10 @@ impl Engines {
         let vlm = if opts.fast_only {
             None
         } else {
-            match VlmClient::new(opts.ollama_url.clone(), opts.vlm_model.clone()) {
+            match VlmClient::new(opts.backend, opts.ollama_url.clone(), opts.vlm_model.clone()) {
                 Ok(client) => match client.check_available() {
                     Ok(()) => {
-                        eprintln!("Stage 2 VLM ready: ollama ({})", client.model);
+                        eprintln!("Stage 2 VLM ready: {} ({})", client.backend_name(), client.model);
                         Some(client)
                     }
                     Err(e) => {
@@ -202,7 +206,7 @@ impl Engines {
         };
 
         if faces.is_none() && siglip.is_none() && vlm.is_none() {
-            return Err("no AI models available; run `omapicd models pull` or pull an Ollama vision model".into());
+            return Err("no AI models available; run `omapicd models pull`, pull an Ollama vision model, or use --backend claude".into());
         }
         Ok(Engines { faces, siglip, vlm })
     }
@@ -324,25 +328,81 @@ pub fn scan(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOption
     engines.release_stage1();
 
     // Stage 2: VLM captions & open-ended tags
-    if engines.vlm.is_some() && !need_s2.is_empty() {
-        let t0 = Instant::now();
-        let total = need_s2.len();
-        let mut ok = 0usize;
-        println!("Stage 2 (Ollama VLM captions & tags): {total} images…");
-        for (i, (id, path)) in need_s2.iter().enumerate() {
-            match engines.run_stage2(db, *id, path) {
-                Ok(true) => ok += 1,
-                Ok(false) => break,
-                Err(e) => eprintln!("\n  ! {}: {e}", path.display()),
-            }
-            let elapsed = t0.elapsed().as_secs_f32().max(0.01);
-            eprint!("\r  [{}/{}] {:.2} imgs/s", i + 1, total, (i + 1) as f32 / elapsed);
-        }
-        eprintln!();
-        println!("Stage 2 done: {ok}/{total} captioned in {:.1}s", t0.elapsed().as_secs_f32());
+    if let Some(vlm) = engines.vlm.as_ref().filter(|_| !need_s2.is_empty()) {
+        let jobs = opts.jobs.unwrap_or_else(|| opts.backend.default_jobs()).max(1);
+        run_stage2_parallel(db, vlm, &need_s2, jobs);
     }
 
     Ok(())
+}
+
+/// Caption `items` with `jobs` worker threads; SQLite writes stay on the calling thread.
+fn run_stage2_parallel(db: &mut Db, vlm: &VlmClient, items: &[(i64, PathBuf)], jobs: usize) {
+    let t0 = Instant::now();
+    let total = items.len();
+    println!("Stage 2 ({} {} captions & tags, {jobs} parallel): {total} images…", vlm.backend_name(), vlm.model);
+
+    // Context comes from the DB, so build it up front on this thread.
+    let contexts: Vec<VlmContext> = items.iter().map(|(id, path)| db.load_vlm_context(*id, path)).collect();
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<(usize, Result<crate::vlm::VlmResult, String>)>();
+
+    let mut ok = 0usize;
+    let mut done = 0usize;
+    let mut consecutive_errors = 0usize;
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(total) {
+            let tx = tx.clone();
+            let (next, abort, contexts) = (&next, &abort, &contexts);
+            scope.spawn(move || {
+                loop {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, path)) = items.get(i) else { break };
+                    let res = load_upright(path).and_then(|img| vlm.describe(&img, &contexts[i]));
+                    if tx.send((i, res)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        for (i, res) in rx {
+            let (id, path) = &items[i];
+            done += 1;
+            match res.and_then(|r| {
+                let tags: Vec<(String, f32)> = r.tags.into_iter().map(|t| (t, 0.90)).collect();
+                db.save_stage2(*id, &r.caption, &tags)
+            }) {
+                Ok(()) => {
+                    ok += 1;
+                    consecutive_errors = 0;
+                }
+                Err(e) => {
+                    eprintln!("\n  ! {}: {e}", path.display());
+                    consecutive_errors += 1;
+                    if e.starts_with("fatal:") || consecutive_errors >= 25 {
+                        eprintln!("  Stage 2 aborted after repeated/fatal errors.");
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            let elapsed = t0.elapsed().as_secs_f32().max(0.01);
+            let (tin, tout) = vlm.token_usage();
+            let tokens = if tin > 0 { format!(" · {}k in / {}k out tokens", tin / 1000, tout / 1000) } else { String::new() };
+            eprint!("\r  [{done}/{total}] {:.2} imgs/s{tokens}   ", done as f32 / elapsed);
+        }
+    });
+    eprintln!();
+    println!("Stage 2 done: {ok}/{total} captioned in {:.1}s", t0.elapsed().as_secs_f32());
+    let (tin, tout) = vlm.token_usage();
+    if tin > 0 {
+        println!("Claude usage: {tin} input + {tout} output tokens");
+    }
 }
 
 /// Daemon mode: initial scan, then watch `dirs` with inotify and process new files + Stage 2 backlog.

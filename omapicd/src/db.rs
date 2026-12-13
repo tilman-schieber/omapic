@@ -659,7 +659,7 @@ impl Db {
             .query_row("SELECT COALESCE(location, '') FROM images WHERE id = ?1", [image_id], |r| r.get(0))
             .unwrap_or_default();
 
-        // Only pass named people when the scene isn't a dense crowd (<= 5 detected faces).
+        // Only pass named people when the scene isn't a dense crowd (<= MAX_CONTEXT_FACES detected faces).
         let total_faces: i64 = self
             .conn
             .query_row(
@@ -669,7 +669,7 @@ impl Db {
             )
             .unwrap_or(0);
         let mut people = Vec::new();
-        if total_faces > 0 && total_faces <= 5 {
+        if total_faces > 0 && total_faces <= MAX_CONTEXT_FACES {
             if let Ok(mut stmt) = self.conn.prepare(
                 "SELECT p.name, COALESCE(f.x, 0.5) + COALESCE(f.w, 0.0) * 0.5 AS cx \
                  FROM image_faces f \
@@ -698,7 +698,11 @@ impl Db {
             }
         }
 
-        let date = date_from_path(path).unwrap_or_default();
+        // EXIF / filename timestamps carry a trustworthy time of day; a bare filename date does not.
+        let date = match crate::geo::extract_taken_at(path) {
+            Some(ts) => crate::geo::describe_taken_at(ts, true),
+            None => date_from_path(path).unwrap_or_default(),
+        };
         crate::vlm::VlmContext { location, date, people }
     }
 }
@@ -719,6 +723,9 @@ fn format_display_person(slug: &str) -> String {
 }
 
 /// Extract `YYYY-MM-DD` from a `YYYYMMDD_...` filename prefix when available.
+/// Max detected faces for which recognized names are still passed to the VLM.
+const MAX_CONTEXT_FACES: i64 = 8;
+
 fn date_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let b = name.as_bytes();

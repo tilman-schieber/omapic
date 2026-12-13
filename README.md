@@ -75,9 +75,10 @@ in two stages:
 1. **Stage 1 (`--fast`, ONNX via `ort` + CUDA/CPU)**: SCRFD face detection,
    ArcFace 512-dim recognition & clustering, SigLIP 2 zero-shot theme tagging,
    and offline reverse geocoding of EXIF GPS coordinates.
-2. **Stage 2 (local Ollama VLM, default `qwen3-vl:8b-instruct`)**: concise descriptions
-   and open-ended tags, enriched with each photo's date, GPS location, and
-   already-named people.
+2. **Stage 2 (VLM captions)**: a short caption and single-word tags, enriched with
+   each photo's capture time, GPS location, and already-named people. Runs on a
+   local Ollama model (default `qwen3-vl:8b-instruct`) or, with `--backend claude`,
+   on Claude Haiku via the Anthropic API (`$ANTHROPIC_API_KEY`, parallel requests).
 
 ```bash
 omapicd models pull                     # SCRFD, ArcFace, SigLIP 2 ONNX
@@ -87,6 +88,8 @@ omapicd scan --fast ~/Pictures/2026     # 1. faces + tags + locations first
 # name clusters in omapic with `p`, prune tiny stranger clusters if desired:
 omapicd people prune --min-photos 3
 omapicd scan --retag-vlm ~/Pictures/2026 # 2. context-aware captions & tags
+# or caption with Claude Haiku (~$0.25 per 1,000 photos):
+omapicd scan --retag-vlm --backend claude --jobs 16 ~/Pictures/2026
 
 omapicd watch ~/Pictures                # continuous inotify watcher
 omapicd status                          # progress & counts

@@ -36,7 +36,9 @@ To visually show a set of files to the user, spawn `omapic <file1> <file2> ...` 
 ### Global Flags & Environment
 - `--db PATH`: SQLite DB override (default `$OMAPIC_DB` or `~/.local/share/omapic/index.db`).
 - `--models-dir PATH`: ONNX models dir (default `~/.local/share/omapic/models`).
-- `$OMAPICD_MODEL`: default Ollama VLM model (`qwen3-vl:8b-instruct`).
+- `$OMAPICD_BACKEND`: default Stage 2 backend (`ollama` or `claude`; default `ollama`).
+- `$OMAPICD_MODEL`: default Ollama VLM model (`qwen3-vl:8b-instruct`). The Claude backend defaults to `claude-haiku-5-5` (override with `--model`).
+- `$ANTHROPIC_API_KEY`: required for `--backend claude`.
 - `$OLLAMA_HOST`: default Ollama URL (`http://127.0.0.1:11434`).
 
 ### Indexing & Maintenance
@@ -48,20 +50,22 @@ omapicd backfill-date                        # extract EXIF/filename capture dat
 omapicd prune [PATH...]                      # delete given paths (or all missing files) from index.db
 
 omapicd scan [OPTIONS] <DIR_OR_FILE>...      # one-shot index (resumable; skips already-indexed mtime+size)
-  --fast                                     # Stage 1 only (SCRFD + ArcFace + SigLIP 2 + EXIF GPS), skip Ollama VLM
-  --retag-vlm                                # re-run Stage 2 Ollama VLM even on already-captioned images
+  --fast                                     # Stage 1 only (SCRFD + ArcFace + SigLIP 2 + EXIF GPS), skip Stage 2 VLM
+  --retag-vlm                                # re-run Stage 2 VLM even on already-captioned images
   --cpu                                      # disable CUDA for ONNX Runtime
   --prune                                    # delete DB rows whose files no longer exist on disk
-  --model <NAME>                             # override Ollama VLM model
+  --backend ollama|claude                    # Stage 2 backend (claude = Anthropic API, needs $ANTHROPIC_API_KEY)
+  --jobs <N>                                 # parallel Stage 2 requests (default 1 ollama, 8 claude)
+  --model <NAME>                             # override VLM model
   --ollama-url <URL>                         # override Ollama endpoint
 
-omapicd watch [--fast] [--cpu] [--model ...] [--ollama-url ...] <DIR>...
+omapicd watch [--fast] [--cpu] [--backend ...] [--model ...] [--ollama-url ...] <DIR>...
                                              # continuous inotify watcher
 ```
 
 **Two-stage pipeline notes:**
 - **Stage 1 (`--fast`)**: SCRFD face detection + 5-point alignment + ArcFace 512-dim recognition/clustering (`MIN_CLUSTER_SIZE = 3`) + 125-concept SigLIP 2 zero-shot tagging + offline EXIF GPS reverse-geocoding.
-- **Stage 2 (Ollama VLM)**: concise caption + open-ended tags, enriched with photo date, GPS location, and already-named people (with left/center/right hints when ≤ 5 faces). Stage 1 ONNX sessions are automatically skipped if only Stage 2 is pending, and dropped before Stage 2 starts so ONNX and Ollama do not compete for RAM/VRAM.
+- **Stage 2 (Ollama or Claude VLM)**: short caption (≤ 15 words) + 2–5 single-word tags (multi-word/hyphenated tags are dropped), enriched with capture time (EXIF/filename, incl. time of day so light is described correctly), GPS location, and already-named people (with left/center/right hints when ≤ 8 faces). The prompt forbids head counts, listing people, and repeating date/season/place names (those are indexed separately); names are used only for a clearly identified person doing something, and famous visible landmarks are named. Stage 1 ONNX sessions are automatically skipped if only Stage 2 is pending, and dropped before Stage 2 starts so ONNX and Ollama do not compete for RAM/VRAM.
 - **Run long scans in an isolated systemd user unit**, never inside the user's terminal session cgroup (prevents `systemd-oomd` from killing the terminal):
   ```bash
   systemd-run --user --unit=omapicd-scan --property=Nice=10 \
