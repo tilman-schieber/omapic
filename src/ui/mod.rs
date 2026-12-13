@@ -51,6 +51,7 @@ const HELP_LEFT: &str = "\
 <b>Esc</b>             back out (range → zoom → filter → all)
 <b>Alt+←</b>/<b>→</b> / drag  manual reorder
 <b>r</b> / <b>Shift+R</b>     rotate right / left (save via <b>Ctrl+K</b>)
+<b>Del</b>             move selected image(s) to trash
 <b>Ctrl+Z</b>          undo · <b>Ctrl+Shift+Z</b> redo";
 
 const HELP_RIGHT: &str = "\
@@ -2040,6 +2041,9 @@ impl App {
             (Key::C, _) => self.repin_compare(),
             (Key::r, _) => self.rotate(1),
             (Key::R, _) => self.rotate(-1),
+            (Key::Delete | Key::KP_Delete, _) => {
+                glib::spawn_future_local(commands::run_trash_selected(self.clone()));
+            }
             (Key::m, _) => self.toggle_mark(),
             (Key::plus | Key::equal | Key::KP_Add, _) => self.resize_cells(1),
             (Key::minus | Key::KP_Subtract, _) => self.resize_cells(-1),
@@ -2090,6 +2094,12 @@ impl App {
     fn visible_files(&self) -> Vec<(ImageId, PathBuf)> {
         let session = self.session.borrow();
         self.view.borrow().iter().map(|&id| (id, session.image(id).path.clone())).collect()
+    }
+
+    /// Currently selected image (or selected range), in display order.
+    fn selected_files(&self) -> Vec<(ImageId, PathBuf)> {
+        let session = self.session.borrow();
+        session.selection().into_iter().map(|id| (id, session.image(id).path.clone())).collect()
     }
 
     fn base_view_name(&self) -> String {

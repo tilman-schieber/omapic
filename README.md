@@ -28,7 +28,8 @@ when you run an explicit command from `Ctrl+K` (or `Ctrl+E`) and confirm it (`y`
 Three ideas carry everything:
 
 - **Bins (`1`–`9`, `0`) & marks (`m`)** — exclusive numbered piles plus one
-  independent mark flag. `Shift+Arrows` / `Ctrl+A` select ranges, `Ctrl+Z` /
+  independent mark flag. `Shift+Arrows` / `Ctrl+A` select ranges, `Del` moves
+  selected image(s) to desktop trash (with `y` confirmation), `Ctrl+Z` /
   `Ctrl+Shift+Z` undo/redo.
 - **Views (`Alt+1`…`0`, `Alt+M`, `Alt+U`, `Esc`)** — isolate one bin, your
   marks, or what is still undecided. Reorder any view by hand (`Alt+←`/`Alt+→`

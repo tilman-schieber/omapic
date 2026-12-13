@@ -34,6 +34,7 @@ enum Command {
     ContactSheet,
     SaveRotations,
     Shell,
+    TrashSelected,
     Trash,
     RejectPerson,
     ReassignPerson,
@@ -69,6 +70,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Create contact sheet…", Command::ContactSheet),
     ("Save rotations to files…", Command::SaveRotations),
     ("Run shell command on workspace…", Command::Shell),
+    ("Move selected image(s) to trash… (Del)", Command::TrashSelected),
     ("Move workspace to trash…", Command::Trash),
     ("Reject person from workspace… (false positive)", Command::RejectPerson),
     ("Reassign person in workspace…", Command::ReassignPerson),
@@ -125,6 +127,11 @@ pub async fn run_add(app: Rc<App>) {
 /// `Ctrl+E`: export currently shown images as resized JPEGs.
 pub async fn run_export_jpeg(app: Rc<App>) {
     execute(app, Command::ExportJpeg).await;
+}
+
+/// `Del`: move the selected image (or active range) to desktop trash after confirmation.
+pub async fn run_trash_selected(app: Rc<App>) {
+    execute(app, Command::TrashSelected).await;
 }
 
 /// `[` / `]`: jump to previous / next sibling directory containing images.
@@ -258,6 +265,7 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::Rename => rename(&app).await,
         Command::ContactSheet => contact_sheet(&app).await,
         Command::SaveRotations => save_rotations(&app).await,
+        Command::TrashSelected => trash_selected(&app).await,
         Command::Trash => trash(&app).await,
         Command::RejectPerson => reject_person(&app).await,
         Command::ReassignPerson => reassign_person(&app).await,
@@ -996,13 +1004,32 @@ fn name_list(files: &[(usize, PathBuf)]) -> String {
     lines.join("\n")
 }
 
+async fn trash_selected(app: &Rc<App>) -> Outcome {
+    let files = app.selected_files();
+    if files.is_empty() {
+        return Err("no image selected".into());
+    }
+    let (question, detail) = if files.len() == 1 {
+        let path = &files[0].1;
+        (format!("Move {} to the trash?", file_name(path)), crate::cli::short_path(path))
+    } else {
+        (format!("Move {} selected images to the trash?", files.len()), name_list(&files))
+    };
+    trash_files(app, files, &question, &detail).await
+}
+
 async fn trash(app: &Rc<App>) -> Outcome {
     let files = app.visible_files();
     if files.is_empty() {
         return Err(format!("{} is empty", app.view_name()));
     }
     let question = format!("Move the {} files of {} to the trash?", files.len(), app.view_name());
-    if app.palette.confirm(&question, &name_list(&files), false).await != Some(true) {
+    let detail = name_list(&files);
+    trash_files(app, files, &question, &detail).await
+}
+
+async fn trash_files(app: &Rc<App>, files: Vec<(usize, PathBuf)>, question: &str, detail: &str) -> Outcome {
+    if app.palette.confirm(question, detail, false).await != Some(true) {
         return Ok(None);
     }
     let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
@@ -1012,6 +1039,7 @@ async fn trash(app: &Rc<App>) -> Outcome {
     app.sync();
     match outcome.error {
         Some(error) => Err(format!("trashed {} of {}: {error}", gone.len(), files.len())),
+        None if gone.len() == 1 => Ok(Some(format!("moved {} to the trash", file_name(&files[0].1)))),
         None => Ok(Some(format!("{} files moved to the trash", gone.len()))),
     }
 }
