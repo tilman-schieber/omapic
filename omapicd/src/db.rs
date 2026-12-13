@@ -228,6 +228,7 @@ impl Db {
             "ALTER TABLE image_faces ADD COLUMN embedding BLOB",
             "ALTER TABLE image_faces ADD COLUMN locked INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE image_faces ADD COLUMN not_a_face INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE images ADD COLUMN caption_edited INTEGER NOT NULL DEFAULT 0",
         ];
         for sql in additions {
             let _ = self.conn.execute(sql, []);
@@ -381,6 +382,7 @@ impl Db {
     }
 
     /// Store Stage 2 VLM results (caption + open-ended tags), respecting rejected tags.
+    /// A hand-edited caption (`caption_edited = 1`) is kept; only the tags are refreshed.
     pub fn save_stage2(&mut self, image_id: i64, caption: &str, tags: &[(String, f32)]) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM image_tags WHERE image_id = ?1 AND source = 'vlm'", [image_id])
@@ -403,7 +405,8 @@ impl Db {
             .map_err(|e| e.to_string())?;
         }
         tx.execute(
-            "UPDATE images SET caption = ?1, stage = ?2, indexed_at = ?3 WHERE id = ?4",
+            "UPDATE images SET caption = CASE WHEN caption_edited = 1 THEN caption ELSE ?1 END, \
+             stage = ?2, indexed_at = ?3 WHERE id = ?4",
             params![caption.trim(), STAGE_VLM_DONE, now_secs(), image_id],
         )
         .map_err(|e| e.to_string())?;
@@ -474,6 +477,38 @@ impl Db {
             self.conn.execute("DELETE FROM images WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
         }
         Ok(missing.len())
+    }
+
+    /// Replace the caption of `path` by hand; Stage 2 re-runs will keep it.
+    pub fn set_caption(&self, path: &Path, caption: &str) -> Result<(), String> {
+        let abs = expand_tilde(path);
+        let n = self
+            .conn
+            .execute(
+                "UPDATE images SET caption = ?1, caption_edited = 1 WHERE path = ?2",
+                params![caption.trim(), abs.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("{} is not in the index", abs.display()));
+        }
+        Ok(())
+    }
+
+    /// Drop the hand-edited flag so the next Stage 2 run (`scan --retag-vlm`) rewrites the caption.
+    pub fn reset_captions(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut n = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE images SET caption_edited = 0 WHERE path = ?1 AND caption_edited = 1")
+                .map_err(|e| e.to_string())?;
+            for path in paths {
+                n += stmt.execute([expand_tilde(path).to_string_lossy()]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     /// Delete specific image rows by path (e.g. after trashing in `omapic`).
@@ -707,6 +742,81 @@ impl Db {
     }
 }
 
+/// Result of keeping a caption in step with a face that changed person.
+#[derive(Debug, PartialEq)]
+pub enum CaptionFix {
+    /// The caption doesn't mention the old person.
+    NotMentioned,
+    /// Old name replaced by the new one.
+    Updated { from: String, to: String },
+    /// The caption names the old person but can't be fixed automatically (no new name, or both already named).
+    StillMentions(String),
+}
+
+impl CaptionFix {
+    /// Suffix for omapicd's one-line status messages (empty when nothing to report).
+    pub fn note(&self) -> String {
+        match self {
+            CaptionFix::NotMentioned => String::new(),
+            CaptionFix::Updated { from, to } => format!(" · caption updated ({from} → {to})"),
+            CaptionFix::StillMentions(name) => format!(" · caption still mentions {name} (press e in omapic to edit)"),
+        }
+    }
+}
+
+/// After a face on `image_id` moved away from `old_slug` (to `new_slug`, or to nobody),
+/// replace the old display name in the caption. Unnamed `person_NN` clusters are never in captions.
+pub fn fix_caption_names(conn: &Connection, image_id: i64, old_slug: &str, new_slug: Option<&str>) -> Result<CaptionFix, String> {
+    if old_slug.starts_with("person_") || Some(old_slug) == new_slug {
+        return Ok(CaptionFix::NotMentioned);
+    }
+    let caption: String = conn
+        .query_row("SELECT COALESCE(caption, '') FROM images WHERE id = ?1", [image_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let from = format_display_person(old_slug);
+    if replace_word(&caption, &from, &from).is_none() {
+        return Ok(CaptionFix::NotMentioned);
+    }
+    let Some(to) = new_slug.filter(|s| !s.starts_with("person_")).map(format_display_person) else {
+        return Ok(CaptionFix::StillMentions(from));
+    };
+    if replace_word(&caption, &to, &to).is_some() {
+        // "Jonas and Leonel …" with Jonas → Leonel would read "Leonel and Leonel"; leave it to the user.
+        return Ok(CaptionFix::StillMentions(from));
+    }
+    let new_caption = replace_word(&caption, &from, &to).unwrap_or(caption);
+    conn.execute("UPDATE images SET caption = ?1 WHERE id = ?2", params![new_caption, image_id])
+        .map_err(|e| e.to_string())?;
+    Ok(CaptionFix::Updated { from, to })
+}
+
+/// Replace whole-word occurrences of `from` with `to`; `None` if `from` doesn't occur as a word.
+fn replace_word(text: &str, from: &str, to: &str) -> Option<String> {
+    if from.is_empty() {
+        return None;
+    }
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut found = false;
+    while let Some(pos) = rest.find(from) {
+        let before = if pos > 0 { rest[..pos].chars().last() } else { out.chars().last() };
+        let after = rest[pos + from.len()..].chars().next();
+        out.push_str(&rest[..pos]);
+        if is_word(before) || is_word(after) {
+            out.push_str(from);
+        } else {
+            out.push_str(to);
+            found = true;
+        }
+        rest = &rest[pos + from.len()..];
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
 /// Format stored person slug (`alex_wadouh` -> `Alex Wadouh`, `jonas` -> `Jonas`).
 fn format_display_person(slug: &str) -> String {
     slug.split('_')
@@ -762,4 +872,67 @@ fn rejected_tag_ids(tx: &Connection, image_id: i64) -> HashSet<i64> {
         .ok()
         .map(|it| it.flatten().collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_caption_survives_stage2_rerun() {
+        let dir = std::env::temp_dir().join(format!("omapicd-caption-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(&dir.join("index.db")).unwrap();
+        let p = dir.join("img.jpg");
+        std::fs::write(&p, "data").unwrap();
+        let (id, _) = db.register_image(&p).unwrap();
+        let caption = |db: &Db| -> String {
+            db.conn.query_row("SELECT caption FROM images WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+
+        db.save_stage2(id, "AI caption", &[("beach".into(), 0.9)]).unwrap();
+        db.set_caption(&p, "  My own words  ").unwrap();
+        assert_eq!(caption(&db), "My own words");
+
+        db.save_stage2(id, "New AI caption", &[("sunset".into(), 0.9)]).unwrap();
+        assert_eq!(caption(&db), "My own words");
+
+        assert_eq!(db.reset_captions(&[p.clone()]).unwrap(), 1);
+        db.save_stage2(id, "New AI caption", &[]).unwrap();
+        assert_eq!(caption(&db), "New AI caption");
+
+        assert!(db.set_caption(&dir.join("missing.jpg"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_whole_words_only() {
+        assert_eq!(replace_word("Jonas laughing", "Jonas", "Leonel").as_deref(), Some("Leonel laughing"));
+        assert_eq!(replace_word("Jonas's bike, Jonas.", "Jonas", "Mia").as_deref(), Some("Mia's bike, Mia."));
+        assert_eq!(replace_word("Jonasson runs", "Jonas", "Mia"), None);
+        assert_eq!(replace_word("Big Jonas Bucher", "Bucher", "Mia").as_deref(), Some("Big Jonas Mia"));
+    }
+
+    #[test]
+    fn caption_follows_face_reassignment() {
+        let dir = std::env::temp_dir().join(format!("omapicd-capfix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(&dir.join("index.db")).unwrap();
+        let p = dir.join("img.jpg");
+        std::fs::write(&p, "data").unwrap();
+        let (id, _) = db.register_image(&p).unwrap();
+        db.save_stage2(id, "Jonas laughing beside a red bicycle", &[]).unwrap();
+
+        let fix = fix_caption_names(&db.conn, id, "jonas", Some("leonel")).unwrap();
+        assert_eq!(fix, CaptionFix::Updated { from: "Jonas".into(), to: "Leonel".into() });
+        assert_eq!(fix_caption_names(&db.conn, id, "jonas", Some("mia")).unwrap(), CaptionFix::NotMentioned);
+        assert_eq!(fix_caption_names(&db.conn, id, "leonel", None).unwrap(), CaptionFix::StillMentions("Leonel".into()));
+        assert_eq!(fix_caption_names(&db.conn, id, "person_03", Some("mia")).unwrap(), CaptionFix::NotMentioned);
+
+        db.save_stage2(id, "Jonas and Leonel on a hill", &[]).unwrap();
+        assert_eq!(fix_caption_names(&db.conn, id, "jonas", Some("leonel")).unwrap(), CaptionFix::StillMentions("Jonas".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

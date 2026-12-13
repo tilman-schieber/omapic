@@ -69,6 +69,8 @@ pub struct Preview {
 
     info_visible: Cell<bool>,
     show_faces: Cell<bool>,
+    /// Face being edited with `f`: drawn highlighted, all other boxes dimmed.
+    focus_face: Cell<Option<i64>>,
     highlight_people: RefCell<Vec<String>>,
     on_face_click: RefCell<Option<Box<dyn Fn(PathBuf, FaceBox)>>>,
     on_tag_click: RefCell<Option<Box<dyn Fn(String)>>>,
@@ -187,6 +189,7 @@ impl Preview {
             ref_info,
             info_visible: Cell::new(false),
             show_faces: Cell::new(false),
+            focus_face: Cell::new(None),
             highlight_people: RefCell::default(),
             on_face_click: RefCell::default(),
             on_tag_click: RefCell::default(),
@@ -335,6 +338,17 @@ impl Preview {
         self.ref_face_overlay.queue_draw();
     }
 
+    pub fn faces_shown(&self) -> bool {
+        self.show_faces.get()
+    }
+
+    /// Highlight one face box (by `image_faces.id`) and dim the rest; `None` restores normal drawing.
+    pub fn set_focus_face(&self, face_id: Option<i64>) {
+        if self.focus_face.replace(face_id) != face_id {
+            self.face_overlay.queue_draw();
+        }
+    }
+
     pub fn set_highlight_people(&self, people: Vec<String>) {
         if *self.highlight_people.borrow() != people {
             self.highlight_people.replace(people);
@@ -362,7 +376,8 @@ impl Preview {
             }
             let dims = this.target.get().and_then(|id| this.dimensions(id));
             let hi = this.highlight_people.borrow();
-            draw_face_boxes(cr, w as f64, h as f64, dims, &this.picture, &faces, this.target_turns.get(), &hi);
+            let focus = this.focus_face.get();
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.picture, &faces, this.target_turns.get(), &hi, focus);
         });
 
         let weak = Rc::downgrade(self);
@@ -379,7 +394,7 @@ impl Preview {
             }
             let dims = this.ref_dimensions(shot);
             let hi = this.highlight_people.borrow();
-            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &meta.faces, shot.turns, &hi);
+            draw_face_boxes(cr, w as f64, h as f64, dims, &this.ref_picture, &meta.faces, shot.turns, &hi, None);
         });
 
         // Clicking a face box when `b` is active opens instant single-face naming/rejection.
@@ -928,28 +943,25 @@ fn draw_face_boxes(
     faces: &[FaceBox],
     turns: u8,
     highlight: &[String],
+    focus: Option<i64>,
 ) {
     let Some((ox, oy, draw_w, draw_h)) = fitted_rect(area_w, area_h, dims, picture) else { return };
-    let filtering_people = !highlight.is_empty();
+    let filtering_people = !highlight.is_empty() || focus.is_some();
+    let highlighted = |face: &FaceBox| match focus {
+        Some(id) => face.id == id,
+        None => face.person.as_ref().is_some_and(|p| highlight.iter().any(|h| p.contains(h))),
+    };
 
     cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(12.0);
 
     // Draw dimmed boxes first so highlighted boxes and labels always sit on top.
     let mut order: Vec<usize> = (0..faces.len()).collect();
-    order.sort_by_key(|&i| {
-        faces[i]
-            .person
-            .as_ref()
-            .is_some_and(|p| highlight.iter().any(|h| p.contains(h)))
-    });
+    order.sort_by_key(|&i| highlighted(&faces[i]));
 
     for idx in order {
         let face = &faces[idx];
-        let is_hi = face
-            .person
-            .as_ref()
-            .is_some_and(|p| highlight.iter().any(|h| p.contains(h)));
+        let is_hi = highlighted(face);
         let dimmed = filtering_people && !is_hi;
 
         let (nx, ny, nw, nh) = rotate_box(face.x as f64, face.y as f64, face.w as f64, face.h as f64, turns % 4);

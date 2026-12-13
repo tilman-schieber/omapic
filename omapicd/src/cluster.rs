@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::db::{Db, FaceRow, decode_embedding, encode_embedding, normalize_person};
+use crate::db::{CaptionFix, Db, FaceRow, decode_embedding, encode_embedding, fix_caption_names, normalize_person};
 
 /// Minimum cosine similarity to assign a face to a known (named) person's centroid.
 pub const MATCH_THRESHOLD: f32 = 0.46;
@@ -298,14 +298,23 @@ pub fn reject_person(db: &mut Db, person_name: &str, paths: &[PathBuf]) -> Resul
     Ok(rejected)
 }
 
+/// Outcome of `reassign_person`: faces moved, plus how the affected captions were handled.
+#[derive(Debug, Default)]
+pub struct ReassignReport {
+    pub faces: usize,
+    pub captions_updated: usize,
+    pub captions_to_check: usize,
+}
+
 /// Reassign faces from `from_person` (or unassigned faces if `from_person` is None)
 /// on `paths` to `to_person`, locking them and recording rejection of `from_person`.
+/// Captions naming the previous person are updated to the new name.
 pub fn reassign_person(
     db: &mut Db,
     from_person: Option<&str>,
     to_person: &str,
     paths: &[PathBuf],
-) -> Result<usize, String> {
+) -> Result<ReassignReport, String> {
     let to_id = db.ensure_person(to_person)?;
     let from_id = match from_person {
         Some(name) if !name.trim().is_empty() => Some(
@@ -316,11 +325,12 @@ pub fn reassign_person(
     };
     let image_ids = db.image_ids_for_paths(paths)?;
     if image_ids.is_empty() {
-        return Ok(0);
+        return Ok(ReassignReport::default());
     }
 
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
     let mut updated = 0usize;
+    let mut previous: Vec<(i64, String)> = Vec::new();
     for image_id in image_ids {
         let face_ids: Vec<i64> = match from_id {
             Some(fid) => {
@@ -346,6 +356,17 @@ pub fn reassign_person(
             }
         };
         for face_id in face_ids {
+            let old_name: Option<String> = tx
+                .query_row(
+                    "SELECT p.name FROM image_faces f JOIN people p ON p.id = f.person_id WHERE f.id = ?1",
+                    [face_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(name) = old_name {
+                previous.push((image_id, name));
+            }
             if let Some(fid) = from_id {
                 if fid != to_id {
                     tx.execute(
@@ -369,10 +390,19 @@ pub fn reassign_person(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
+    let mut report = ReassignReport { faces: updated, ..Default::default() };
+    let to_norm = normalize_person(to_person);
+    for (image_id, old_name) in previous {
+        match fix_caption_names(&db.conn, image_id, &old_name, Some(&to_norm))? {
+            CaptionFix::Updated { .. } => report.captions_updated += 1,
+            CaptionFix::StillMentions(_) => report.captions_to_check += 1,
+            CaptionFix::NotMentioned => {}
+        }
+    }
     if updated > 0 {
         recompute_centroids(db)?;
     }
-    Ok(updated)
+    Ok(report)
 }
 
 /// Permanently mark faces on `paths` (optionally scoped to `person_name`) as non-faces
@@ -484,12 +514,8 @@ pub fn assign_face_by_id(db: &mut Db, face_id: i64, to_person: &str) -> Result<S
         return Err("person name cannot be empty".into());
     }
     let to_id = db.ensure_person(&norm)?;
-    let old_person: Option<i64> = db
-        .conn
-        .query_row("SELECT person_id FROM image_faces WHERE id = ?1", [face_id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("unknown face id: {face_id}"))?;
+    let (image_id, old_person) = face_owner(db, face_id)?;
+    let old_name = person_name(db, old_person);
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
     if let Some(old_id) = old_person.filter(|&id| id != to_id) {
         tx.execute(
@@ -509,18 +535,33 @@ pub fn assign_face_by_id(db: &mut Db, face_id: i64, to_person: &str) -> Result<S
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    let fix = match &old_name {
+        Some(old) => fix_caption_names(&db.conn, image_id, old, Some(&norm))?,
+        None => CaptionFix::NotMentioned,
+    };
     recompute_centroids(db)?;
-    Ok(format!("assigned face → @{norm}"))
+    Ok(format!("assigned face → @{norm}{}", fix.note()))
+}
+
+/// `(image_id, person_id)` of a detected face.
+fn face_owner(db: &Db, face_id: i64) -> Result<(i64, Option<i64>), String> {
+    db.conn
+        .query_row("SELECT image_id, person_id FROM image_faces WHERE id = ?1", [face_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown face id: {face_id}"))
+}
+
+fn person_name(db: &Db, person_id: Option<i64>) -> Option<String> {
+    let id = person_id?;
+    db.conn.query_row("SELECT name FROM people WHERE id = ?1", [id], |r| r.get(0)).ok()
 }
 
 /// Permanently reject a single face from its currently assigned person.
 pub fn reject_face_by_id(db: &mut Db, face_id: i64) -> Result<String, String> {
-    let old_person: Option<i64> = db
-        .conn
-        .query_row("SELECT person_id FROM image_faces WHERE id = ?1", [face_id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("unknown face id: {face_id}"))?;
+    let (image_id, old_person) = face_owner(db, face_id)?;
     let Some(pid) = old_person else {
         return Ok("face had no assigned person".into());
     };
@@ -537,12 +578,15 @@ pub fn reject_face_by_id(db: &mut Db, face_id: i64) -> Result<String, String> {
     tx.execute("UPDATE image_faces SET person_id = NULL, locked = 0 WHERE id = ?1", [face_id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    let fix = fix_caption_names(&db.conn, image_id, &name, None)?;
     recluster(db, false)?;
-    Ok(format!("rejected @{name} on face"))
+    Ok(format!("rejected @{name} on face{}", fix.note()))
 }
 
 /// Permanently mark a single detected face ID as not-a-face.
 pub fn mark_face_not_a_face_by_id(db: &mut Db, face_id: i64) -> Result<String, String> {
+    let (image_id, old_person) = face_owner(db, face_id)?;
+    let old_name = person_name(db, old_person);
     let changed = db
         .conn
         .execute(
@@ -553,8 +597,12 @@ pub fn mark_face_not_a_face_by_id(db: &mut Db, face_id: i64) -> Result<String, S
     if changed == 0 {
         return Err(format!("unknown face id: {face_id}"));
     }
+    let fix = match &old_name {
+        Some(old) => fix_caption_names(&db.conn, image_id, old, None)?,
+        None => CaptionFix::NotMentioned,
+    };
     recompute_centroids(db)?;
-    Ok("marked detection as not-a-face".into())
+    Ok(format!("marked detection as not-a-face{}", fix.note()))
 }
 
 /// Unassign and remove unnamed `person_NN` clusters that appear in fewer than
@@ -658,7 +706,7 @@ mod tests {
         assert_ne!(img2_person, Some(alice_id));
 
         // Reassign img2 directly to bob -> locked
-        assert_eq!(reassign_person(&mut db, None, "bob", &[paths[2].clone()]).unwrap(), 1);
+        assert_eq!(reassign_person(&mut db, None, "bob", &[paths[2].clone()]).unwrap().faces, 1);
         let bob_id = db.find_person_id("bob").unwrap().unwrap();
         recluster(&mut db, true).unwrap();
         let img2_person: Option<i64> = db

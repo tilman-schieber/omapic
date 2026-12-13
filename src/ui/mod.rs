@@ -64,6 +64,8 @@ const HELP_RIGHT: &str = "\
 <span alpha=\"60%\">PEOPLE, CLIPBOARD &amp; COMMANDS</span>
 <b>p</b>               name face clusters (4-crop triage)
 <b>b</b>               face boxes (click any box to edit)
+<b>f</b>               fix faces in selected photo (step through)
+<b>e</b>               edit caption of selected photo
 <b>Ctrl+C</b>          copy 1600px image (~250 KB)
 <b>Ctrl+Shift+C</b>    copy selected file path(s)
 <b>Ctrl+E</b>          export workspace as resized JPEGs
@@ -612,6 +614,12 @@ impl App {
 
     /// Load AI captions, tags, and faces for the current session off-thread.
     pub(super) fn load_metadata(self: &Rc<Self>) {
+        let app = self.clone();
+        glib::spawn_future_local(async move { app.reload_metadata().await });
+    }
+
+    /// Like `load_metadata`, but resolves once the fresh metadata is applied.
+    pub(super) async fn reload_metadata(self: &Rc<Self>) {
         let Some(db) = self.db_path.clone() else { return };
         let paths: Vec<PathBuf> = self
             .session
@@ -625,15 +633,12 @@ impl App {
             return;
         }
         let generation = self.thumbs.generation();
-        let app = self.clone();
-        glib::spawn_future_local(async move {
-            let Ok(map) = gio::spawn_blocking(move || meta::load_for_paths(&db, &paths)).await else { return };
-            if app.thumbs.generation() != generation {
-                return;
-            }
-            app.session.borrow_mut().apply_metadata_owned(map);
-            app.sync();
-        });
+        let Ok(map) = gio::spawn_blocking(move || meta::load_for_paths(&db, &paths)).await else { return };
+        if self.thumbs.generation() != generation {
+            return;
+        }
+        self.session.borrow_mut().apply_metadata_owned(map);
+        self.sync();
     }
 
     /// Follow writes to the external SQLite DB (and its WAL) while running.
@@ -2031,6 +2036,12 @@ impl App {
             }
             (Key::p | Key::P, _) => {
                 glib::spawn_future_local(commands::run_name_people(self.clone()));
+            }
+            (Key::e, _) => {
+                glib::spawn_future_local(commands::run_edit_caption(self.clone()));
+            }
+            (Key::f, _) => {
+                glib::spawn_future_local(commands::run_fix_faces(self.clone()));
             }
             (Key::bracketleft, _) => {
                 glib::spawn_future_local(commands::step_sibling(self.clone(), false));

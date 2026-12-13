@@ -60,6 +60,14 @@ Three ideas carry everything:
   strangers, `Ctrl+O` opens a `cluster: @person_XX` session to clean false
   positives before merging). Press `b` on any photo to toggle face boxes and
   click any box to reassign, reject (`Ctrl+X`), or mark not-a-face (`Ctrl+D`).
+- **Fix faces by keyboard**: press `f` to step through the selected photo's
+  faces left to right (the current box is highlighted). `Enter` assigns the
+  typed name and moves on (empty input keeps the face), `→`/`←` skip,
+  `Ctrl+X` rejects, `Ctrl+D` marks not-a-face. If the caption names the old
+  person, it is rewritten to the new name; the dialog says so beforehand.
+- **Fix captions**: press `e` to edit the selected photo's AI caption. Edited
+  captions are kept when Stage 2 runs again (`omapicd caption reset PATH…`
+  hands them back to the AI).
 - **Share, shell & pipelines**: `Ctrl+C` copies a web-sized `1600px` image
   (~250 KB) to the clipboard, `Ctrl+Shift+C` copies selected file path(s), and
   `Ctrl+E` exports the shown workspace as resized JPEGs (`Ctrl+K` also offers

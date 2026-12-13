@@ -59,6 +59,11 @@ omapicd scan [OPTIONS] <DIR_OR_FILE>...      # one-shot index (resumable; skips 
   --model <NAME>                             # override VLM model
   --ollama-url <URL>                         # override Ollama endpoint
 
+# assign-face / reject-face / not-a-face-id / reassign also swap the old person's display name in the caption
+# (whole word, e.g. "Jonas laughing" → "Leonel laughing"); without a new name they report "caption still mentions …".
+omapicd caption set <PATH> <TEXT>            # hand-edit a caption (omapic `e`); sets caption_edited=1 so Stage 2 keeps it
+omapicd caption reset <PATH>...              # clear caption_edited so the next `scan --retag-vlm` regenerates it
+
 omapicd watch [--fast] [--cpu] [--backend ...] [--model ...] [--ollama-url ...] <DIR>...
                                              # continuous inotify watcher
 ```

@@ -31,6 +31,9 @@ pub enum FaceAction {
     Assign(String),
     Reject,
     NotAFace,
+    /// `f` stepping: keep this face as is and move on (Enter on empty input, →, PgDn).
+    Next,
+    Prev,
     Close,
 }
 
@@ -59,6 +62,8 @@ pub struct PeopleOverlay {
     suggested: RefCell<Option<(String, f32)>>,
     cluster_reply: RefCell<Option<async_channel::Sender<ClusterAction>>>,
     face_reply: RefCell<Option<async_channel::Sender<FaceAction>>>,
+    /// Single-face dialog opened by `f` (stepping through a photo's faces) rather than a click.
+    stepping: Cell<bool>,
     focus_return: RefCell<Option<gtk::Widget>>,
 }
 
@@ -128,6 +133,7 @@ impl PeopleOverlay {
             suggested: RefCell::default(),
             cluster_reply: RefCell::default(),
             face_reply: RefCell::default(),
+            stepping: Cell::new(false),
             focus_return: RefCell::default(),
         });
 
@@ -258,12 +264,16 @@ impl PeopleOverlay {
         rx.recv().await.unwrap_or(ClusterAction::Close)
     }
 
-    /// Show one clicked face box crop from a photo and let the user assign, reject, or mark not-a-face.
+    /// Show one face crop from a photo and let the user assign, reject, or mark not-a-face.
+    /// `position` = `(index, total)` when stepping through a photo's faces with `f`;
+    /// `note` is an extra first hint line (e.g. that the caption will follow the change).
     pub async fn ask_single_face(
         self: &Rc<Self>,
         path: PathBuf,
         face: &FaceBox,
         named_people: Vec<String>,
+        position: Option<(usize, usize)>,
+        note: Option<String>,
     ) -> FaceAction {
         let (tx, rx) = async_channel::bounded(1);
         self.face_reply.replace(Some(tx));
@@ -275,11 +285,22 @@ impl PeopleOverlay {
             Some(p) => format!("currently @{p}"),
             None => "unassigned".into(),
         };
-        self.title.set_label(&format!("Face #{}  ·  {current}", face.id));
+        self.stepping.set(position.is_some());
+        let which = match position {
+            Some((i, n)) => format!("Face {}/{n}", i + 1),
+            None => format!("Face #{}", face.id),
+        };
+        self.title.set_label(&format!("{which}  ·  {current}"));
         let reject_hint = if face.person.is_some() { " · ctrl+x reject person" } else { "" };
-        self.hint.set_label(&format!(
-            "enter assign & lock · tab complete{reject_hint} · ctrl+d not a face · esc cancel"
-        ));
+        let keys = if position.is_some() {
+            format!("enter assign & next (empty: keep) · →/← next/prev{reject_hint} · ctrl+d not a face · esc done")
+        } else {
+            format!("enter assign & lock · tab complete{reject_hint} · ctrl+d not a face · esc cancel")
+        };
+        self.hint.set_label(&match note {
+            Some(note) => format!("{note}\n{keys}"),
+            None => keys,
+        });
         self.entry.set_text("");
         self.root.set_visible(true);
         self.refilter();
@@ -436,6 +457,8 @@ impl PeopleOverlay {
             Mode::SingleFace => {
                 if !name.is_empty() {
                     self.send_face(FaceAction::Assign(name));
+                } else if self.stepping.get() {
+                    self.send_face(FaceAction::Next);
                 }
             }
             Mode::Closed => {}
@@ -486,6 +509,19 @@ impl PeopleOverlay {
             // Single-face quick rejection / not-a-face
             gdk::Key::x if ctrl && mode == Mode::SingleFace => self.send_face(FaceAction::Reject),
             gdk::Key::d if ctrl && mode == Mode::SingleFace => self.send_face(FaceAction::NotAFace),
+            // `f` stepping through a photo's faces
+            gdk::Key::Page_Down if mode == Mode::SingleFace && self.stepping.get() => self.send_face(FaceAction::Next),
+            gdk::Key::Page_Up if mode == Mode::SingleFace && self.stepping.get() => self.send_face(FaceAction::Prev),
+            gdk::Key::Right
+                if mode == Mode::SingleFace && self.stepping.get() && (alt || self.entry.text().is_empty()) =>
+            {
+                self.send_face(FaceAction::Next)
+            }
+            gdk::Key::Left
+                if mode == Mode::SingleFace && self.stepping.get() && (alt || self.entry.text().is_empty()) =>
+            {
+                self.send_face(FaceAction::Prev)
+            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop

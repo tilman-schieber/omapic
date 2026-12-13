@@ -41,6 +41,8 @@ enum Command {
     RenamePerson,
     NotAFace,
     RejectTag,
+    EditCaption,
+    FixFaces,
     ToggleAdvance,
     ToggleNames,
     CycleSort,
@@ -77,6 +79,8 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Rename / merge person…", Command::RenamePerson),
     ("Mark faces in workspace as not a face…", Command::NotAFace),
     ("Reject AI tag from workspace…", Command::RejectTag),
+    ("Edit caption of selected photo… (e)", Command::EditCaption),
+    ("Fix faces in selected photo… (f)", Command::FixFaces),
     ("Toggle auto-advance on bin/mark", Command::ToggleAdvance),
     ("Toggle filenames under thumbnails", Command::ToggleNames),
     ("Cycle sort order (name / date / size…)", Command::CycleSort),
@@ -199,23 +203,23 @@ pub async fn run_name_people(app: Rc<App>) {
     execute(app, Command::NamePeople).await;
 }
 
+/// `e`: edit the AI caption of the selected photo.
+pub async fn run_edit_caption(app: Rc<App>) {
+    execute(app, Command::EditCaption).await;
+}
+
+/// `f`: step through the selected photo's faces with the keyboard.
+pub async fn run_fix_faces(app: Rc<App>) {
+    execute(app, Command::FixFaces).await;
+}
+
 /// Clicking a face box in the preview when `b` is active: assign, reject, or mark not-a-face.
 pub async fn run_edit_face(app: Rc<App>, path: PathBuf, face: FaceBox) {
     let named = load_named_people(&app).await;
-    let action = app.people.ask_single_face(path, &face, named).await;
+    let note = caption_note(&caption_of(&app, &path), &face);
+    let action = app.people.ask_single_face(path, &face, named, None, note).await;
     app.people.close();
-    let result = match action {
-        FaceAction::Assign(to) => {
-            run_omapicd(&app, vec!["people".into(), "assign-face".into(), face.id.to_string(), to]).await
-        }
-        FaceAction::Reject => {
-            run_omapicd(&app, vec!["people".into(), "reject-face".into(), face.id.to_string()]).await
-        }
-        FaceAction::NotAFace => {
-            run_omapicd(&app, vec!["people".into(), "not-a-face-id".into(), face.id.to_string()]).await
-        }
-        FaceAction::Close => return,
-    };
+    let Some(result) = apply_face_action(&app, &face, action).await else { return };
     match result {
         Ok(msg) => {
             app.load_metadata();
@@ -223,6 +227,144 @@ pub async fn run_edit_face(app: Rc<App>, path: PathBuf, face: FaceBox) {
         }
         Err(err) => app.say(&err, true),
     }
+}
+
+/// Run the omapicd command for a single-face decision; `None` when nothing was changed.
+async fn apply_face_action(app: &Rc<App>, face: &FaceBox, action: FaceAction) -> Option<Result<String, String>> {
+    let args: Vec<String> = match action {
+        FaceAction::Assign(to) if face.person.as_deref() == Some(to.as_str()) => return None,
+        FaceAction::Assign(to) => vec!["people".into(), "assign-face".into(), face.id.to_string(), to],
+        FaceAction::Reject => vec!["people".into(), "reject-face".into(), face.id.to_string()],
+        FaceAction::NotAFace => vec!["people".into(), "not-a-face-id".into(), face.id.to_string()],
+        FaceAction::Next | FaceAction::Prev | FaceAction::Close => return None,
+    };
+    Some(run_omapicd(app, args).await)
+}
+
+/// `jonas_bucher` → `Jonas Bucher`, the way omapicd writes names into captions.
+fn display_person(slug: &str) -> String {
+    slug.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn caption_of(app: &Rc<App>, path: &Path) -> String {
+    let session = app.session.borrow();
+    session
+        .images()
+        .iter()
+        .find(|e| e.path == path)
+        .and_then(|e| e.meta.as_ref())
+        .map(|m| m.caption.clone())
+        .unwrap_or_default()
+}
+
+/// Tell the user up front when changing this face will rewrite the caption.
+fn caption_note(caption: &str, face: &FaceBox) -> Option<String> {
+    let person = face.person.as_deref().filter(|p| !p.starts_with("person_"))?;
+    let name = display_person(person);
+    mentions_word(caption, &name).then(|| format!("the caption mentions {name}: reassigning updates it to the new name"))
+}
+
+/// Whole-word match (so "Jonas" doesn't match "Jonasson").
+fn mentions_word(text: &str, word: &str) -> bool {
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(word)
+        .any(|(i, _)| !is_word(text[..i].chars().last()) && !is_word(text[i + word.len()..].chars().next()))
+}
+
+/// Other photos on screen that still show `person` (for the "same mistake elsewhere?" hint).
+fn others_with_person(app: &Rc<App>, path: &Path, person: &str) -> usize {
+    let session = app.session.borrow();
+    app.visible_files()
+        .iter()
+        .filter(|(_, p)| p != path)
+        .filter(|(id, _)| session.image(*id).meta.as_ref().is_some_and(|m| m.people.iter().any(|x| x == person)))
+        .count()
+}
+
+/// `f`: walk the selected photo's faces left to right; each decision is saved immediately.
+async fn fix_faces(app: &Rc<App>) -> Outcome {
+    let (id, path) = {
+        let session = app.session.borrow();
+        let Some(id) = session.selected() else { return Err("no photo selected".into()) };
+        (id, session.image(id).path.clone())
+    };
+    if app.db_path().is_none() {
+        return Err("no index database; faces come from omapicd".into());
+    }
+    let faces_of = |app: &Rc<App>| -> Vec<FaceBox> {
+        let session = app.session.borrow();
+        let mut faces = session.image(id).meta.as_ref().map(|m| m.faces.clone()).unwrap_or_default();
+        faces.sort_by(|a, b| (a.x + a.w / 2.0).total_cmp(&(b.x + b.w / 2.0)));
+        faces
+    };
+    if faces_of(app).is_empty() {
+        return Err("no faces detected in this photo".into());
+    }
+
+    let boxes_were_on = app.preview.faces_shown();
+    app.preview.set_show_faces(true);
+    let named = load_named_people(app).await;
+    let mut idx = 0usize;
+    let mut changes = 0usize;
+    let mut last_msg = None;
+    loop {
+        let faces = faces_of(app);
+        if faces.is_empty() || idx >= faces.len() {
+            break;
+        }
+        let face = faces[idx].clone();
+        app.preview.set_focus_face(Some(face.id));
+        let note = caption_note(&caption_of(app, &path), &face);
+        let action = app.people.ask_single_face(path.clone(), &face, named.clone(), Some((idx, faces.len())), note).await;
+        let advance = match &action {
+            FaceAction::Close => break,
+            FaceAction::Prev => {
+                idx = idx.checked_sub(1).unwrap_or(faces.len() - 1);
+                continue;
+            }
+            FaceAction::Next => true,
+            FaceAction::NotAFace => false, // the box disappears, the next face slides into this slot
+            FaceAction::Assign(_) | FaceAction::Reject => true,
+        };
+        let old_person = face.person.clone();
+        let reassigned_from = match &action {
+            FaceAction::Assign(to) => old_person.filter(|p| p != to && !p.starts_with("person_")),
+            _ => None,
+        };
+        if let Some(result) = apply_face_action(app, &face, action).await {
+            let mut msg = result?;
+            changes += 1;
+            app.reload_metadata().await;
+            if let Some(old) = reassigned_from {
+                let n = others_with_person(app, &path, &old);
+                if n > 0 {
+                    msg.push_str(&format!(
+                        " · @{old} is in {n} other shown photo(s): Ctrl+K › Reassign person in workspace fixes a series"
+                    ));
+                }
+            }
+            app.say(&msg, false);
+            last_msg = Some(msg);
+        }
+        if advance {
+            idx += 1;
+        }
+    }
+    app.people.close();
+    app.preview.set_focus_face(None);
+    app.preview.set_show_faces(boxes_were_on);
+    Ok(match (changes, last_msg) {
+        (0, _) => Some("faces unchanged".into()),
+        (1, Some(msg)) => Some(msg),
+        (n, _) => Some(format!("{n} face change(s) saved")),
+    })
 }
 
 async fn load_named_people(app: &Rc<App>) -> Vec<String> {
@@ -260,6 +402,8 @@ async fn execute(app: Rc<App>, command: Command) {
             Ok(None)
         }
         Command::NamePeople => name_people(&app).await,
+        Command::EditCaption => edit_caption(&app).await,
+        Command::FixFaces => fix_faces(&app).await,
         Command::Shell => shell(&app).await,
         Command::Transfer(op) => transfer(&app, op).await,
         Command::Rename => rename(&app).await,
@@ -1219,6 +1363,30 @@ async fn run_omapicd(app: &Rc<App>, args: Vec<String>) -> Result<String, String>
     .map_err(|_| "omapicd task crashed".to_string())?
 }
 
+/// Replace the selected photo's caption via `omapicd caption set`; edited captions survive re-tagging.
+async fn edit_caption(app: &Rc<App>) -> Outcome {
+    let (path, current) = {
+        let session = app.session.borrow();
+        let Some(id) = session.selected() else { return Err("no photo selected".into()) };
+        let image = session.image(id);
+        let caption = image.meta.as_ref().map(|m| m.caption.clone()).unwrap_or_default();
+        (image.path.clone(), caption)
+    };
+    if app.db_path().is_none() {
+        return Err("no index database; captions come from omapicd".into());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = format!("Edit caption of {name} (Enter saves, Esc cancels)");
+    let Some(text) = app.palette.ask(&title, &current, false).await else { return Ok(None) };
+    let text = text.trim().to_string();
+    if text == current.trim() {
+        return Ok(None);
+    }
+    run_omapicd(app, vec!["caption".into(), "set".into(), path.display().to_string(), text]).await?;
+    app.load_metadata();
+    Ok(Some(format!("caption saved for {name}")))
+}
+
 async fn reject_person(app: &Rc<App>) -> Outcome {
     let files = app.visible_files();
     if files.is_empty() {
@@ -1367,4 +1535,23 @@ async fn reject_tag(app: &Rc<App>) -> Outcome {
     let msg = run_omapicd(app, args).await?;
     app.load_metadata();
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(person: Option<&str>) -> FaceBox {
+        FaceBox { id: 1, x: 0.1, y: 0.1, w: 0.2, h: 0.2, person: person.map(str::to_string) }
+    }
+
+    #[test]
+    fn caption_note_only_for_named_people_in_caption() {
+        assert!(caption_note("Jonas laughing", &face(Some("jonas"))).is_some());
+        assert!(caption_note("Jonas Bucher at the door", &face(Some("jonas_bucher"))).is_some());
+        assert!(caption_note("Jonasson laughing", &face(Some("jonas"))).is_none());
+        assert!(caption_note("Kids on a bridge", &face(Some("jonas"))).is_none());
+        assert!(caption_note("Person laughing", &face(Some("person_03"))).is_none());
+        assert!(caption_note("Jonas laughing", &face(None)).is_none());
+    }
 }

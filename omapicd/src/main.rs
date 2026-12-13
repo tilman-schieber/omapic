@@ -105,6 +105,11 @@ enum Cmd {
         #[command(subcommand)]
         action: PeopleCmd,
     },
+    /// Edit AI captions by hand (edited captions survive `scan --retag-vlm`)
+    Caption {
+        #[command(subcommand)]
+        action: CaptionCmd,
+    },
     /// Manage AI tag rejections
     Tags {
         #[command(subcommand)]
@@ -172,6 +177,17 @@ enum PeopleCmd {
     RejectFace { face_id: i64 },
     /// Permanently mark a single face detection by ID as not-a-face
     NotAFaceId { face_id: i64 },
+}
+
+#[derive(Subcommand)]
+enum CaptionCmd {
+    /// Replace the caption of one image
+    Set { path: PathBuf, text: String },
+    /// Let the next `scan --retag-vlm` regenerate these captions again
+    Reset {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -275,8 +291,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
                 PeopleCmd::Reassign { from, to, paths } => {
-                    let n = cluster::reassign_person(&mut db, from.as_deref(), &to, &paths)?;
-                    println!("reassigned {n} face(s) → @{}", db::normalize_person(&to));
+                    let r = cluster::reassign_person(&mut db, from.as_deref(), &to, &paths)?;
+                    let mut msg = format!("reassigned {} face(s) → @{}", r.faces, db::normalize_person(&to));
+                    if r.captions_updated > 0 {
+                        msg.push_str(&format!(" · {} caption(s) updated", r.captions_updated));
+                    }
+                    if r.captions_to_check > 0 {
+                        msg.push_str(&format!(" · {} caption(s) still name the old person (press e to edit)", r.captions_to_check));
+                    }
+                    println!("{msg}");
                     Ok(())
                 }
                 PeopleCmd::NotAFace { person, paths } => {
@@ -315,6 +338,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
             }
+        }
+        Cmd::Caption { action: CaptionCmd::Set { path, text } } => {
+            let db = Db::open(&db_path)?;
+            db.set_caption(&path, &text)?;
+            println!("caption saved");
+            Ok(())
+        }
+        Cmd::Caption { action: CaptionCmd::Reset { paths } } => {
+            let mut db = Db::open(&db_path)?;
+            let n = db.reset_captions(&paths)?;
+            println!("{n} caption(s) will be regenerated on the next `scan --retag-vlm`");
+            Ok(())
         }
         Cmd::Tags { action: TagsCmd::Reject { tag, paths } } => {
             let mut db = Db::open(&db_path)?;
