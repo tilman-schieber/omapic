@@ -333,7 +333,7 @@
       </p>
       <ul>
         <li><strong>Stage 1 (<code>--fast</code>, ONNX + EXIF):</strong> face detection/recognition (SCRFD + ArcFace), 125 core SigLIP 2 tags, and offline EXIF GPS reverse-geocoding. Fast enough to run first across years of photos so you can name people in <kbd>p</kbd>.</li>
-        <li><strong>Stage 2 (Ollama <code>qwen3-vl:8b</code>):</strong> one-sentence descriptions + open-ended tags, enriched with each photo's location, date, and already-named people. Stage 1 ONNX models are automatically unloaded before Stage 2 runs.</li>
+        <li><strong>Stage 2 (Ollama <code>qwen3-vl:8b-instruct</code>):</strong> one-sentence descriptions + open-ended tags, enriched with each photo's location, date, and already-named people. Stage 1 ONNX models are automatically unloaded before Stage 2 runs.</li>
       </ul>
 <pre><code># One-time model download (SCRFD, ArcFace, SigLIP 2)
 omapicd models pull

@@ -36,7 +36,7 @@ To visually show a set of files to the user, spawn `omapic <file1> <file2> ...` 
 ### Global Flags & Environment
 - `--db PATH`: SQLite DB override (default `$OMAPIC_DB` or `~/.local/share/omapic/index.db`).
 - `--models-dir PATH`: ONNX models dir (default `~/.local/share/omapic/models`).
-- `$OMAPICD_MODEL`: default Ollama VLM model (`qwen3-vl:8b`).
+- `$OMAPICD_MODEL`: default Ollama VLM model (`qwen3-vl:8b-instruct`).
 - `$OLLAMA_HOST`: default Ollama URL (`http://127.0.0.1:11434`).
 
 ### Indexing & Maintenance

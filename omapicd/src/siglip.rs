@@ -29,10 +29,6 @@ pub const VOCABULARY: &[(&str, &str)] = &[
     // People & social
     ("portrait", "a portrait photograph of a person"),
     ("selfie", "a selfie photograph"),
-    ("group", "a group photo of several people together"),
-    ("family", "a family photograph"),
-    ("friends", "friends hanging out together"),
-    ("child", "a photograph of a child or toddler"),
     ("baby", "a photograph of a baby"),
     ("couple", "a romantic couple together"),
     ("wedding", "a wedding celebration"),
@@ -41,7 +37,6 @@ pub const VOCABULARY: &[(&str, &str)] = &[
     ("crowd", "a large crowd of people"),
     ("silhouette", "a silhouette against bright light"),
     // Nature & landscapes
-    ("landscape", "a scenic landscape photograph"),
     ("mountain", "mountains and alpine peaks"),
     ("hiking", "hiking on a mountain trail"),
     ("forest", "a dense forest with trees"),
@@ -58,8 +53,6 @@ pub const VOCABULARY: &[(&str, &str)] = &[
     ("garden", "a lush garden with plants"),
     ("park", "a public park with trees and paths"),
     ("flower", "close-up of colorful flowers"),
-    ("tree", "trees and foliage"),
-    ("sky", "a dramatic sky with clouds"),
     ("clouds", "dramatic clouds in the sky"),
     ("stars", "a starry night sky or milky way"),
     ("moon", "the moon in the sky"),

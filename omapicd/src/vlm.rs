@@ -10,8 +10,50 @@ use image::codecs::jpeg::JpegEncoder;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
-pub const DEFAULT_VLM_MODEL: &str = "qwen3-vl:8b";
+pub const DEFAULT_VLM_MODEL: &str = "qwen3-vl:8b-instruct";
 const MAX_VLM_EDGE: u32 = 1024;
+
+/// Overly broad filler tags that add noise to autocomplete and search.
+const GENERIC_TAG_STOPLIST: &[&str] = &[
+    "child", "children", "kid", "kids", "toddler", "boy", "boys", "girl", "girls",
+    "man", "men", "woman", "women", "person", "people", "human", "humans",
+    "family", "friends", "friend", "group", "gathering",
+    "outdoor", "outdoors", "outside", "indoor", "indoors", "inside",
+    "nature", "natural", "greenery", "foliage", "tree", "trees", "plant", "plants", "grass",
+    "sunny", "sunlight", "sunshine", "daylight", "daytime", "bright", "light", "shadow", "shadows",
+    "landscape", "scenery", "scenic", "view", "background", "sky",
+    "photo", "photograph", "photography", "picture", "image", "snapshot", "candid", "moment",
+    "smiling", "smile", "happy", "joy", "fun", "playful", "posing", "standing", "sitting", "looking",
+    "casual", "everyday", "lifestyle", "summer day", "warm", "colorful",
+];
+
+fn normalize_tag(raw: &str) -> Option<String> {
+    let tag = raw.trim().trim_start_matches('#').to_lowercase();
+    if tag.is_empty() || tag.len() > 32 {
+        return None;
+    }
+    let normalized = match tag.as_str() {
+        "mountains" => "mountain",
+        "beaches" => "beach",
+        "flowers" => "flower",
+        "rocks" => "rock",
+        "boats" => "boat",
+        "dogs" => "dog",
+        "cats" => "cat",
+        "bicycles" | "bikes" => "bicycle",
+        "streets" => "street",
+        "buildings" => "building",
+        "bridges" => "bridge",
+        "clouds" => "cloud",
+        "waves" => "wave",
+        "shadows" => "shadow",
+        other => other,
+    };
+    if GENERIC_TAG_STOPLIST.contains(&normalized) {
+        return None;
+    }
+    Some(normalized.to_string())
+}
 
 pub struct VlmClient {
     client: reqwest::blocking::Client,
@@ -40,6 +82,7 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct ChatOptions {
     temperature: f32,
+    num_predict: i32,
 }
 
 #[derive(Serialize)]
@@ -101,7 +144,7 @@ impl VlmContext {
              (only name specific landmarks you actually recognize visually — never invent landmarks).\n\
              Return JSON with:\n\
              - \"caption\": one concise, factual sentence (max 22 words) describing the scene, subjects, setting, and mood. {people_rule}\n\
-             - \"tags\": 4 to 10 short lowercase keyword tags (1-2 words each, e.g. \"sunset\", \"mountain\", \"street food\", \"portrait\", \"golden hour\", \"cat\", \"blurry\"). No hashtags, no names of people.",
+             - \"tags\": 2 to 5 specific, concrete lowercase keyword tags (1-2 words each) for distinctive objects, activities, settings, or lighting (e.g. \"campfire\", \"bicycle\", \"playground\", \"golden hour\", \"surfboard\", \"stone path\", \"ice cream\", \"cat\"). Avoid generic filler like \"outdoor\", \"nature\", \"trees\", \"sunny\", \"people\", \"child\", \"children\", \"family\", \"friends\", \"smiling\". No hashtags, no names of people.",
             ctx_lines.join("\n")
         )
     }
@@ -111,7 +154,7 @@ const BASE_PROMPT: &str = "\
 Analyze this photograph for an image library search index.
 Return JSON with:
 - \"caption\": one concise, factual sentence (max 20 words) describing the scene, subjects, setting, and mood.
-- \"tags\": 4 to 10 short lowercase keyword tags (1-2 words each, e.g. \"sunset\", \"mountain\", \"street food\", \"portrait\", \"golden hour\", \"cat\", \"blurry\"). No hashtags, no names of people.";
+- \"tags\": 2 to 5 specific, concrete lowercase keyword tags (1-2 words each) for distinctive objects, activities, settings, or lighting (e.g. \"campfire\", \"bicycle\", \"playground\", \"golden hour\", \"surfboard\", \"stone path\", \"ice cream\", \"cat\"). Avoid generic filler like \"outdoor\", \"nature\", \"trees\", \"sunny\", \"people\", \"child\", \"children\", \"family\", \"friends\", \"smiling\". No hashtags, no names of people.";
 
 impl VlmClient {
     pub fn new(base_url: Option<String>, model: Option<String>) -> Result<Self, String> {
@@ -199,7 +242,7 @@ impl VlmClient {
             think: false,
             format: schema,
             messages: vec![ChatMessage { role: "user", content: &prompt, images: vec![b64] }],
-            options: ChatOptions { temperature: 0.2 },
+            options: ChatOptions { temperature: 0.2, num_predict: 256 },
         };
 
         let url = format!("{}/api/chat", self.base_url);
@@ -217,12 +260,7 @@ impl VlmClient {
         let mut parsed: VlmResult = serde_json::from_str(resp.message.content.trim())
             .map_err(|e| format!("parse VLM JSON: {e} (got: {})", resp.message.content))?;
         parsed.caption = parsed.caption.trim().to_string();
-        parsed.tags = parsed
-            .tags
-            .into_iter()
-            .map(|t| t.trim().trim_start_matches('#').to_lowercase())
-            .filter(|t| !t.is_empty() && t.len() <= 32)
-            .collect();
+        parsed.tags = parsed.tags.into_iter().filter_map(|t| normalize_tag(&t)).collect();
         parsed.tags.sort();
         parsed.tags.dedup();
         Ok(parsed)

@@ -64,13 +64,13 @@ in two stages:
 1. **Stage 1 (`--fast`, ONNX via `ort` + CUDA/CPU)**: SCRFD face detection,
    ArcFace 512-dim recognition & clustering, SigLIP 2 zero-shot theme tagging,
    and offline reverse geocoding of EXIF GPS coordinates.
-2. **Stage 2 (local Ollama VLM, default `qwen3-vl:8b`)**: concise descriptions
+2. **Stage 2 (local Ollama VLM, default `qwen3-vl:8b-instruct`)**: concise descriptions
    and open-ended tags, enriched with each photo's date, GPS location, and
    already-named people.
 
 ```bash
 omapicd models pull                     # SCRFD, ArcFace, SigLIP 2 ONNX
-ollama pull qwen3-vl:8b                 # optional Stage 2 VLM
+ollama pull qwen3-vl:8b-instruct        # optional Stage 2 VLM
 
 omapicd scan --fast ~/Pictures/2026     # 1. faces + tags + locations first
 # name clusters in omapic with `p`, prune tiny stranger clusters if desired:

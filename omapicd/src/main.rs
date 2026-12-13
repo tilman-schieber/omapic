@@ -55,7 +55,7 @@ enum Cmd {
         /// Remove index rows for files that no longer exist on disk
         #[arg(long)]
         prune: bool,
-        /// Ollama VLM model name (default: qwen3-vl:8b or $OMAPICD_MODEL)
+        /// Ollama VLM model name (default: qwen3-vl:8b-instruct or $OMAPICD_MODEL)
         #[arg(long)]
         model: Option<String>,
         /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
@@ -73,7 +73,7 @@ enum Cmd {
         /// Force CPU execution for ONNX Runtime (disable CUDA)
         #[arg(long)]
         cpu: bool,
-        /// Ollama VLM model name (default: qwen3-vl:8b or $OMAPICD_MODEL)
+        /// Ollama VLM model name (default: qwen3-vl:8b-instruct or $OMAPICD_MODEL)
         #[arg(long)]
         model: Option<String>,
         /// Ollama base URL (default: http://127.0.0.1:11434 or $OLLAMA_HOST)
