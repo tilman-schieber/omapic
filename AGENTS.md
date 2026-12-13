@@ -44,6 +44,8 @@ To visually show a set of files to the user, spawn `omapic <file1> <file2> ...` 
 omapicd models pull                          # download SCRFD, ArcFace, SigLIP 2 ONNX models
 omapicd status                               # counts: images (stage 1 / stage 2), faces, people, tags, locations, rejections
 omapicd backfill-location                    # extract EXIF GPS & offline reverse-geocode for already-indexed rows
+omapicd backfill-date                        # extract EXIF/filename capture dates (`taken_at`) for already-indexed rows
+omapicd prune [PATH...]                      # delete given paths (or all missing files) from index.db
 
 omapicd scan [OPTIONS] <DIR_OR_FILE>...      # one-shot index (resumable; skips already-indexed mtime+size)
   --fast                                     # Stage 1 only (SCRFD + ArcFace + SigLIP 2 + EXIF GPS), skip Ollama VLM

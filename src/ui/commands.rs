@@ -1035,8 +1035,18 @@ async fn trash_files(app: &Rc<App>, files: Vec<(usize, PathBuf)>, question: &str
     let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
     let outcome = gio::spawn_blocking(move || fsops::trash(&paths)).await.map_err(|_| "trash crashed".to_string())?;
     let gone: Vec<usize> = outcome.done.iter().map(|&i| files[i].0).collect();
+    let trashed_paths: Vec<String> = outcome.done.iter().map(|&i| files[i].1.display().to_string()).collect();
     app.session.borrow_mut().remove(&gone);
     app.sync();
+    // Keep SQLite index in sync via `omapicd prune` (omapic itself stays strictly read-only).
+    if !trashed_paths.is_empty() && app.db_path().is_some_and(|p| p.is_file()) {
+        for chunk in trashed_paths.chunks(500) {
+            let mut args = Vec::with_capacity(chunk.len() + 1);
+            args.push("prune".into());
+            args.extend(chunk.iter().cloned());
+            let _ = run_omapicd(app, args).await;
+        }
+    }
     match outcome.error {
         Some(error) => Err(format!("trashed {} of {}: {error}", gone.len(), files.len())),
         None if gone.len() == 1 => Ok(Some(format!("moved {} to the trash", file_name(&files[0].1)))),

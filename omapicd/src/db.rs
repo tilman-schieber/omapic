@@ -476,6 +476,23 @@ impl Db {
         Ok(missing.len())
     }
 
+    /// Delete specific image rows by path (e.g. after trashing in `omapic`).
+    /// Foreign keys (`ON DELETE CASCADE`) automatically clean up tags, faces, and rejections.
+    pub fn delete_paths(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM images WHERE path = ?1").map_err(|e| e.to_string())?;
+            for path in paths {
+                let abs = expand_tilde(path);
+                let s = abs.to_string_lossy().into_owned();
+                deleted += stmt.execute([&s]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
     pub fn image_ids_for_paths(&self, paths: &[PathBuf]) -> Result<Vec<i64>, String> {
         let mut out = Vec::new();
         let mut stmt = self.conn.prepare("SELECT id FROM images WHERE path = ?1").map_err(|e| e.to_string())?;

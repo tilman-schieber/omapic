@@ -86,6 +86,10 @@ enum Cmd {
     BackfillLocation,
     /// Extract capture timestamps (`taken_at` from EXIF / filename) for existing indexed images
     BackfillDate,
+    /// Remove deleted files from the index (specific paths if given, else all missing files)
+    Prune {
+        paths: Vec<PathBuf>,
+    },
     /// Manage recognised people, face clusters, and false-positive rejections
     People {
         #[command(subcommand)]
@@ -226,6 +230,12 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut db = Db::open(&db_path)?;
             let (checked, corrected) = pipeline::backfill_dates(&mut db)?;
             println!("Checked {checked} image(s): {corrected} had capture date differing from file mtime");
+            Ok(())
+        }
+        Cmd::Prune { paths } => {
+            let mut db = Db::open(&db_path)?;
+            let removed = if paths.is_empty() { db.prune_missing()? } else { db.delete_paths(&paths)? };
+            println!("pruned {removed} image(s) from index");
             Ok(())
         }
         Cmd::People { action } => {
