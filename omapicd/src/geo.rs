@@ -74,6 +74,256 @@ pub fn read_gps(path: &Path) -> Option<(f64, f64)> {
     Some((lat, lon))
 }
 
+/// Extract photo capture timestamp (Unix seconds):
+/// 1. EXIF `DateTimeOriginal` (0x9003), `DateTimeDigitized` (0x9004), or `DateTime` (0x0132)
+/// 2. Filename timestamp (`YYYYMMDD_HHMMSS`, `YYYYMMDD`, `YYYY-MM-DD`, `YYYY_MM_DD`)
+/// 3. `None` (caller falls back to `mtime` or folder year)
+pub fn extract_taken_at(path: &Path) -> Option<i64> {
+    if let Some(ts) = read_exif_taken_at(path) {
+        return Some(ts);
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(ts) = parse_filename_timestamp(name) {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// If a file has neither EXIF nor filename date and its filesystem `mtime` is in a
+/// different year from an explicit `/YYYY/` parent folder, anchor it in that folder year
+/// so copied/restored old scans don't pollute recent years like `2026`.
+pub fn resolve_taken_at(path: &Path, mtime: Option<i64>) -> Option<i64> {
+    if let Some(ts) = extract_taken_at(path) {
+        return Some(ts);
+    }
+    if let Some(folder_year) = folder_year_from_path(path) {
+        let mtime_year = mtime.map(unix_year);
+        if mtime_year != Some(folder_year) {
+            return Some(civil_to_unix(folder_year, 1, 1, 12, 0, 0));
+        }
+    }
+    mtime
+}
+
+fn read_exif_taken_at(path: &Path) -> Option<i64> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut head = Vec::new();
+    File::open(path).ok()?.take(128 * 1024).read_to_end(&mut head).ok()?;
+    let tiff = match ext.as_str() {
+        "jpg" | "jpeg" => find_jpeg_exif(&head)?,
+        "webp" => find_webp_exif(&head)?,
+        "tif" | "tiff" => head.as_slice(),
+        _ => return None,
+    };
+    parse_tiff_taken_at(tiff)
+}
+
+fn parse_tiff_taken_at(tiff: &[u8]) -> Option<i64> {
+    let le = match tiff.get(..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let ascii_at = |entry: usize| -> Option<&str> {
+        let typ = u16_at(entry + 2)?;
+        let cnt = u32_at(entry + 4)? as usize;
+        if typ != 2 || cnt < 19 || cnt > 64 {
+            return None;
+        }
+        let off = u32_at(entry + 8)? as usize;
+        let slice = tiff.get(off..off + cnt)?;
+        std::str::from_utf8(slice).ok()
+    };
+
+    let ifd0 = u32_at(4)? as usize;
+    let count0 = u16_at(ifd0)? as usize;
+    let mut exif_ifd = None;
+    let mut dt0: Option<i64> = None;
+    for n in 0..count0 {
+        let entry = ifd0 + 2 + n * 12;
+        match u16_at(entry)? {
+            0x8769 => exif_ifd = Some(u32_at(entry + 8)? as usize),
+            0x0132 => {
+                if let Some(s) = ascii_at(entry) {
+                    dt0 = parse_exif_datetime(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(exif) = exif_ifd {
+        let count = u16_at(exif)? as usize;
+        let mut orig: Option<i64> = None;
+        let mut dig: Option<i64> = None;
+        for n in 0..count {
+            let entry = exif + 2 + n * 12;
+            match u16_at(entry)? {
+                0x9003 => orig = ascii_at(entry).and_then(parse_exif_datetime),
+                0x9004 => dig = ascii_at(entry).and_then(parse_exif_datetime),
+                _ => {}
+            }
+        }
+        if let Some(ts) = orig.or(dig) {
+            return Some(ts);
+        }
+    }
+    dt0
+}
+
+fn parse_exif_datetime(s: &str) -> Option<i64> {
+    let s = s.trim_matches('\0').trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i32 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let hh: u32 = s.get(11..13)?.parse().ok()?;
+    let mm: u32 = s.get(14..16)?.parse().ok()?;
+    let ss: u32 = s.get(17..19)?.parse().ok()?;
+    valid_datetime(y, m, d, hh, mm, ss)
+}
+
+fn parse_filename_timestamp(name: &str) -> Option<i64> {
+    let b = name.as_bytes();
+    let is_sep = |c: u8| !c.is_ascii_digit();
+    for i in 0..b.len() {
+        if i > 0 && !is_sep(b[i - 1]) {
+            continue;
+        }
+        if i + 4 > b.len() || !b[i..i + 4].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let y: i32 = name[i..i + 4].parse().ok()?;
+        if !(1900..=2099).contains(&y) {
+            continue;
+        }
+        // `YYYYMMDD_HHMMSS` or `YYYYMMDD-HHMMSS` or `YYYYMMDD`
+        if i + 8 <= b.len()
+            && b[i + 4..i + 8].iter().all(u8::is_ascii_digit)
+            && (i + 8 == b.len() || is_sep(b[i + 8]))
+        {
+            let m: u32 = name[i + 4..i + 6].parse().ok()?;
+            let d: u32 = name[i + 6..i + 8].parse().ok()?;
+            if i + 15 <= b.len()
+                && matches!(b[i + 8], b'_' | b'-' | b' ' | b'T' | b't')
+                && b[i + 9..i + 15].iter().all(u8::is_ascii_digit)
+                && (i + 15 == b.len() || is_sep(b[i + 15]))
+            {
+                let hh: u32 = name[i + 9..i + 11].parse().ok()?;
+                let mm: u32 = name[i + 11..i + 13].parse().ok()?;
+                let ss: u32 = name[i + 13..i + 15].parse().ok()?;
+                if let Some(ts) = valid_datetime(y, m, d, hh, mm, ss) {
+                    return Some(ts);
+                }
+            }
+            if let Some(ts) = valid_datetime(y, m, d, 12, 0, 0) {
+                return Some(ts);
+            }
+        }
+        // `YYYY-MM-DD` / `YYYY_MM_DD` (with optional ` HH-MM-SS`)
+        if i + 10 <= b.len()
+            && matches!(b[i + 4], b'-' | b'_' | b'.')
+            && b[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && b[i + 7] == b[i + 4]
+            && b[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+            && (i + 10 == b.len() || is_sep(b[i + 10]))
+        {
+            let m: u32 = name[i + 5..i + 7].parse().ok()?;
+            let d: u32 = name[i + 8..i + 10].parse().ok()?;
+            if i + 19 <= b.len()
+                && matches!(b[i + 10], b'_' | b'-' | b' ' | b'T' | b't')
+                && b[i + 11..i + 13].iter().all(u8::is_ascii_digit)
+                && matches!(b[i + 13], b'-' | b':' | b'.' | b'_')
+                && b[i + 14..i + 16].iter().all(u8::is_ascii_digit)
+                && b[i + 16] == b[i + 13]
+                && b[i + 17..i + 19].iter().all(u8::is_ascii_digit)
+            {
+                let hh: u32 = name[i + 11..i + 13].parse().ok()?;
+                let mm: u32 = name[i + 14..i + 16].parse().ok()?;
+                let ss: u32 = name[i + 17..i + 19].parse().ok()?;
+                if let Some(ts) = valid_datetime(y, m, d, hh, mm, ss) {
+                    return Some(ts);
+                }
+            }
+            if let Some(ts) = valid_datetime(y, m, d, 12, 0, 0) {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+fn folder_year_from_path(path: &Path) -> Option<i32> {
+    let mut parent = path.parent();
+    while let Some(p) = parent {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(y) = name.parse::<i32>() {
+                    if (1900..=2099).contains(&y) {
+                        return Some(y);
+                    }
+                }
+            }
+        }
+        parent = p.parent();
+    }
+    None
+}
+
+fn valid_datetime(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<i64> {
+    if !(1900..=2099).contains(&y) || !(1..=12).contains(&m) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !(1..=max_d).contains(&d) {
+        return None;
+    }
+    Some(civil_to_unix(y, m, d, hh, mm, ss))
+}
+
+fn civil_to_unix(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (i64::from(m) + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss)
+}
+
+fn unix_year(ts: i64) -> i32 {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2)) as i32
+}
+
 fn find_jpeg_exif(data: &[u8]) -> Option<&[u8]> {
     if data.get(..2) != Some(&[0xff, 0xd8]) {
         return None;
@@ -305,5 +555,22 @@ mod tests {
         let (lat, lon) = parse_tiff_gps(&tiff).unwrap();
         assert!((lat - (48.0 + 8.0 / 60.0 + 15.0 / 3600.0)).abs() < 1e-6);
         assert!((lon - (11.0 + 34.0 / 60.0 + 32.0 / 3600.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_filename_and_folder_dates() {
+        let ts = parse_filename_timestamp("20250109_142941_iphone_IMG_0862.jpg").unwrap();
+        assert_eq!(unix_year(ts), 2025);
+        assert_eq!(ts, civil_to_unix(2025, 1, 9, 14, 29, 41));
+
+        let ts2 = parse_filename_timestamp("2025-05-03 20-10 Seite 1.jpeg").unwrap();
+        assert_eq!(unix_year(ts2), 2025);
+
+        let fallback = resolve_taken_at(
+            Path::new("/mnt/Data/Bilder/2016/Scan/scan01.jpg"),
+            Some(civil_to_unix(2026, 12, 12, 10, 0, 0)),
+        )
+        .unwrap();
+        assert_eq!(unix_year(fallback), 2016);
     }
 }

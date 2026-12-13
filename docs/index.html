@@ -314,10 +314,12 @@
         <tbody>
           <tr><td><code>@alice @bob</code></td><td>Photos with <em>both</em> Alice and Bob</td></tr>
           <tr><td><code>@alice (@bob, @claire)</code></td><td>Alice with either Bob <em>or</em> Claire (<code>,</code> and <code>|</code> mean OR)</td></tr>
+          <tr><td><code>@jonas #solo</code></td><td>Built-in face-count tags: <code>#solo</code> (1), <code>#duo</code> (2), <code>#group</code> (3+), <code>#nofaces</code> (0)</td></tr>
+          <tr><td><code>@jonas 22-26</code></td><td>Year &amp; date ranges: <code>22-26</code>, <code>04.26-03.27</code>, <code>15.04.26</code>, <code>>=2024</code>, <code>date:30d</code></td></tr>
+          <tr><td><code>@jonas january</code></td><td>Recurring months &amp; seasons across all years: <code>january</code>/<code>januar</code>, <code>#jan</code>, <code>dec-feb</code>, <code>month:12-2</code>, <code>#summer</code>/<code>#winter</code></td></tr>
+          <tr><td><code>#evening</code> · <code>18:00-22:00</code></td><td>Time-of-day tags (<code>#morning</code>, <code>#afternoon</code>, <code>#evening</code>, <code>#night</code>) or exact ranges (<code>22:00-04:00</code>)</td></tr>
           <tr><td><code>loc:rio #beach -blurry</code></td><td>Beach photos in Rio, excluding blurry shots (<code>-</code> means NOT)</td></tr>
           <tr><td><code>@alice "golden hour"</code></td><td>Bare words and phrases match captions, tags, locations, people, and filenames</td></tr>
-          <tr><td><code>fuji loc:spain</code></td><td>Only Fujifilm photos from Spain (if filenames include <code>_fuji_</code>)</td></tr>
-          <tr><td><code>faces:2+ #sunset</code></td><td>Sunset photos with at least 2 detected faces (also <code>faces:0</code>, <code>1-3</code>)</td></tr>
         </tbody>
       </table>
       <div class="note">

@@ -84,6 +84,8 @@ enum Cmd {
     Status,
     /// Extract EXIF GPS coordinates & offline reverse-geocode locations for existing indexed images
     BackfillLocation,
+    /// Extract capture timestamps (`taken_at` from EXIF / filename) for existing indexed images
+    BackfillDate,
     /// Manage recognised people, face clusters, and false-positive rejections
     People {
         #[command(subcommand)]
@@ -218,6 +220,12 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut db = Db::open(&db_path)?;
             let (checked, found) = pipeline::backfill_locations(&mut db)?;
             println!("Checked {checked} image(s): {found} geotagged with offline reverse-geocoded locations");
+            Ok(())
+        }
+        Cmd::BackfillDate => {
+            let mut db = Db::open(&db_path)?;
+            let (checked, corrected) = pipeline::backfill_dates(&mut db)?;
+            println!("Checked {checked} image(s): {corrected} had capture date differing from file mtime");
             Ok(())
         }
         Cmd::People { action } => {

@@ -15,9 +15,47 @@
 
 use std::path::Path;
 
+use gtk::glib;
+
 use crate::meta::ImageMeta;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateRange {
+    /// Inclusive Unix timestamp bounds (local timezone).
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+}
+
+impl DateRange {
+    fn matches_ts(&self, ts: i64) -> bool {
+        self.start.is_none_or(|lo| ts >= lo) && self.end.is_none_or(|hi| ts <= hi)
+    }
+
+    fn overlaps(&self, lo: i64, hi: i64) -> bool {
+        self.start.is_none_or(|s| hi >= s) && self.end.is_none_or(|e| lo <= e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRange {
+    /// Minutes since local midnight (`0..=1439`). Supports wraparound (`start > end`, e.g. `22:00-04:00`).
+    pub start: u16,
+    pub end: u16,
+}
+
+impl TimeRange {
+    fn matches_ts(&self, ts: i64) -> bool {
+        let Ok(dt) = glib::DateTime::from_unix_local(ts) else { return false };
+        let mins = (dt.hour() as u16) * 60 + (dt.minute() as u16);
+        if self.start <= self.end {
+            mins >= self.start && mins <= self.end
+        } else {
+            mins >= self.start || mins <= self.end
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaceCount {
     Exact(usize),
     AtLeast(usize),
@@ -36,6 +74,35 @@ impl FaceCount {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonthRange {
+    /// Inclusive calendar months `1..=12`. Supports wraparound (`start > end`, e.g. `12..=2` for winter).
+    pub start: u8,
+    pub end: u8,
+}
+
+impl MonthRange {
+    fn contains(&self, month: u8) -> bool {
+        if self.start <= self.end {
+            month >= self.start && month <= self.end
+        } else {
+            month >= self.start || month <= self.end
+        }
+    }
+
+    fn matches_ts(&self, ts: i64) -> bool {
+        let Ok(dt) = glib::DateTime::from_unix_local(ts) else { return false };
+        self.contains(dt.month() as u8)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputedTag {
+    Faces(FaceCount),
+    Months(MonthRange),
+    Time(TimeRange),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Atom {
     /// Matches across people, tags, caption, and file path.
@@ -44,6 +111,10 @@ pub enum Atom {
     Person(String),
     /// `#sunset`, `t:sunset`, `tag:sunset`
     Tag(String),
+    /// Hardcoded computed `#` tag (`#solo`, `#duo`, `#group`, `#nofaces`, `#jan`..`#dec`,
+    /// `#spring`/`#summer`/`#autumn`/`#winter`, `#morning`/`#afternoon`/`#evening`/`#night`),
+    /// matching its computed rule OR an explicit AI tag of the same name.
+    ComputedTag { kind: ComputedTag, tag: String },
     /// `d:smiling`, `desc:smiling`, `caption:smiling`
     Caption(String),
     /// `loc:munich`, `location:italy`, `place:bavaria`
@@ -52,6 +123,12 @@ pub enum Atom {
     Path(String),
     /// `faces:0`, `faces:1`, `faces:2+`, `faces:1-3`, `faces:<=2`, `faces:>=2`
     Faces(FaceCount),
+    /// Calendar dates & ranges: `2024`, `22-26`, `04.26-03.27`, `2026-04`, `15.04.26`, `>=2024`, `date:22`
+    Date(DateRange),
+    /// Recurring month or month range across all years: `january`, `month:jan`, `month:12-2`, `dec-feb`
+    Months(MonthRange),
+    /// Time of day & ranges: `18:00-22:00`, `22:00-04:00`, `time:18-22`, `time:>=20:00`
+    Time(TimeRange),
     /// `tagged` (has any AI metadata row) / `untagged`
     Tagged(bool),
 }
@@ -121,11 +198,42 @@ fn eval_atom(atom: &Atom, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
         }
         Atom::Person(needle) => meta.is_some_and(|m| m.people.iter().any(|p| p.contains(needle))),
         Atom::Tag(needle) => meta.is_some_and(|m| m.tags.iter().any(|t| t.contains(needle))),
+        Atom::ComputedTag { kind, tag } => {
+            if meta.is_some_and(|m| m.tags.iter().any(|t| t == tag)) {
+                return true;
+            }
+            match kind {
+                ComputedTag::Faces(range) => meta.is_some_and(|m| range.matches(m.face_count)),
+                ComputedTag::Months(range) => matches_month_range(range, path_lower, meta),
+                ComputedTag::Time(range) => meta.and_then(|m| m.mtime).is_some_and(|ts| range.matches_ts(ts)),
+            }
+        }
         Atom::Caption(needle) => meta.is_some_and(|m| m.caption_lower.contains(needle)),
         Atom::Location(needle) => meta.is_some_and(|m| m.location_lower.contains(needle)),
         Atom::Path(needle) => path_lower.contains(needle),
         Atom::Faces(range) => meta.is_some_and(|m| range.matches(m.face_count)),
+        Atom::Date(range) => {
+            if let Some(ts) = meta.and_then(|m| m.mtime) {
+                range.matches_ts(ts)
+            } else if let Some((lo, hi)) = infer_date_bounds_from_path(path_lower) {
+                range.overlaps(lo, hi)
+            } else {
+                false
+            }
+        }
+        Atom::Months(range) => matches_month_range(range, path_lower, meta),
+        Atom::Time(range) => meta.and_then(|m| m.mtime).is_some_and(|ts| range.matches_ts(ts)),
         Atom::Tagged(want) => meta.is_some() == *want,
+    }
+}
+
+fn matches_month_range(range: &MonthRange, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
+    if let Some(ts) = meta.and_then(|m| m.mtime) {
+        range.matches_ts(ts)
+    } else if let Some(month) = infer_month_from_path(path_lower) {
+        range.contains(month)
+    } else {
+        false
     }
 }
 
@@ -222,6 +330,11 @@ fn tokenize(input: &str) -> Vec<Token> {
                                     | "dir"
                                     | "path"
                                     | "faces"
+                                    | "date"
+                                    | "when"
+                                    | "year"
+                                    | "month"
+                                    | "time"
                             ) {
                                 key = Some(lower);
                                 i += 1;
@@ -419,13 +532,24 @@ fn word_to_atom(prefix: Option<char>, key: Option<&str>, value: &str, quoted: bo
     let lower = value.to_lowercase();
     match (prefix, key) {
         (Some('@'), _) => Some(Atom::Person(lower)),
-        (Some('#'), _) => Some(Atom::Tag(lower)),
+        (Some('#'), _) | (_, Some("t" | "tag")) => {
+            if !quoted {
+                if let Some(kind) = parse_computed_tag(&lower) {
+                    return Some(Atom::ComputedTag { kind, tag: lower });
+                }
+            }
+            Some(Atom::Tag(lower))
+        }
         (_, Some("p" | "person" | "face")) => Some(Atom::Person(lower)),
-        (_, Some("t" | "tag")) => Some(Atom::Tag(lower)),
         (_, Some("d" | "desc" | "caption")) => Some(Atom::Caption(lower)),
         (_, Some("loc" | "location" | "place")) => Some(Atom::Location(lower)),
         (_, Some("file" | "dir" | "path")) => Some(Atom::Path(lower)),
         (_, Some("faces")) => parse_face_count(&lower).map(Atom::Faces),
+        (_, Some("month")) => parse_month_range(&lower, true).map(Atom::Months),
+        (_, Some("date" | "when" | "year")) => parse_date_range(&lower, true)
+            .map(Atom::Date)
+            .or_else(|| parse_month_range(&lower, false).map(Atom::Months)),
+        (_, Some("time")) => parse_time_range(&lower, true).map(Atom::Time),
         _ => {
             if !quoted {
                 if lower == "tagged" {
@@ -434,10 +558,517 @@ fn word_to_atom(prefix: Option<char>, key: Option<&str>, value: &str, quoted: bo
                 if lower == "untagged" {
                     return Some(Atom::Tagged(false));
                 }
+                if let Some(tr) = parse_time_range(&lower, false) {
+                    return Some(Atom::Time(tr));
+                }
+                if let Some(dr) = parse_date_range(&lower, false) {
+                    return Some(Atom::Date(dr));
+                }
+                if let Some(mr) = parse_bare_month_or_range(&lower) {
+                    return Some(Atom::Months(mr));
+                }
             }
             Some(Atom::Any(lower))
         }
     }
+}
+
+// ── date & time parsing ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DateSpan {
+    start: i64,
+    end: i64,
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(y) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's Gregorian calendar → Unix days fallback.
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn local_ts(y: i32, m: u32, d: u32, hh: i32, mm: i32, ss: i32) -> i64 {
+    if let Ok(dt) = glib::DateTime::from_local(y, m as i32, d as i32, hh, mm, ss as f64) {
+        return dt.to_unix();
+    }
+    days_from_civil(y, m, d) * 86_400 + i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss)
+}
+
+fn span_year(y: i32) -> DateSpan {
+    DateSpan { start: local_ts(y, 1, 1, 0, 0, 0), end: local_ts(y, 12, 31, 23, 59, 59) }
+}
+
+fn span_month(y: i32, m: u32) -> DateSpan {
+    let last = days_in_month(y, m);
+    DateSpan { start: local_ts(y, m, 1, 0, 0, 0), end: local_ts(y, m, last, 23, 59, 59) }
+}
+
+fn span_day(y: i32, m: u32, d: u32) -> DateSpan {
+    DateSpan { start: local_ts(y, m, d, 0, 0, 0), end: local_ts(y, m, d, 23, 59, 59) }
+}
+
+fn parse_year(s: &str, allow_short: bool) -> Option<i32> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match s.len() {
+        4 => s.parse::<i32>().ok().filter(|y| (1900..=2099).contains(y)),
+        2 if allow_short => {
+            let yy = s.parse::<i32>().ok()?;
+            Some(if yy <= 39 { 2000 + yy } else { 1900 + yy })
+        }
+        _ => None,
+    }
+}
+
+fn parse_u32_digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+    if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parse a single date atom into its inclusive `[start, end]` Unix timestamp span.
+/// Supports:
+/// - `YYYY` (and `YY` when `allow_short_year` is true)
+/// - `YYYY-MM`, `YYYY.MM`, `YYYY/MM`
+/// - `YYYY-MM-DD`, `YYYY.MM.DD`, `YYYY/MM/DD`
+/// - `MM.YY`, `MM.YYYY`, `MM/YY`, `MM/YYYY` (e.g. `04.26`, `4.2026`)
+/// - `DD.MM.YY`, `DD.MM.YYYY`, `DD/MM/YY`, `DD/MM/YYYY` (e.g. `15.04.26`)
+fn parse_date_point(s: &str, allow_short_year: bool) -> Option<DateSpan> {
+    if s.is_empty() {
+        return None;
+    }
+    // Plain year
+    if let Some(y) = parse_year(s, allow_short_year) {
+        return Some(span_year(y));
+    }
+    // Dot or slash separated: YYYY.MM(.DD), MM.YY(YY), DD.MM.YY(YY)
+    for sep in ['.', '/'] {
+        if s.contains(sep) {
+            let parts: Vec<&str> = s.split(sep).collect();
+            if parts.len() == 2 {
+                // YYYY.MM
+                if parts[0].len() == 4 {
+                    if let (Some(y), Some(m)) = (parse_year(parts[0], false), parse_u32_digits(parts[1], 1, 2)) {
+                        if (1..=12).contains(&m) {
+                            return Some(span_month(y, m));
+                        }
+                    }
+                }
+                // MM.YY or MM.YYYY
+                if let (Some(m), Some(y)) = (parse_u32_digits(parts[0], 1, 2), parse_year(parts[1], true)) {
+                    if (1..=12).contains(&m) {
+                        return Some(span_month(y, m));
+                    }
+                }
+            } else if parts.len() == 3 {
+                // YYYY.MM.DD
+                if parts[0].len() == 4 {
+                    if let (Some(y), Some(m), Some(d)) = (
+                        parse_year(parts[0], false),
+                        parse_u32_digits(parts[1], 1, 2),
+                        parse_u32_digits(parts[2], 1, 2),
+                    ) {
+                        if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                            return Some(span_day(y, m, d));
+                        }
+                    }
+                }
+                // DD.MM.YY or DD.MM.YYYY
+                if let (Some(d), Some(m), Some(y)) = (
+                    parse_u32_digits(parts[0], 1, 2),
+                    parse_u32_digits(parts[1], 1, 2),
+                    parse_year(parts[2], true),
+                ) {
+                    if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                        return Some(span_day(y, m, d));
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    // Hyphen-separated ISO single date: YYYY-MM or YYYY-MM-DD
+    if s.contains('-') {
+        let parts: Vec<&str> = s.split('-').collect();
+        if parts.len() == 2 && parts[0].len() == 4 {
+            if let (Some(y), Some(m)) = (parse_year(parts[0], false), parse_u32_digits(parts[1], 1, 2)) {
+                if (1..=12).contains(&m) {
+                    return Some(span_month(y, m));
+                }
+            }
+        } else if parts.len() == 3 && parts[0].len() == 4 {
+            if let (Some(y), Some(m), Some(d)) = (
+                parse_year(parts[0], false),
+                parse_u32_digits(parts[1], 1, 2),
+                parse_u32_digits(parts[2], 1, 2),
+            ) {
+                if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                    return Some(span_day(y, m, d));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_relative_date(s: &str) -> Option<DateRange> {
+    let now = glib::DateTime::now_local().ok()?;
+    let y = now.year();
+    let m = now.month() as u32;
+    let d = now.day_of_month() as u32;
+    match s {
+        "today" => {
+            let sp = span_day(y, m, d);
+            Some(DateRange { start: Some(sp.start), end: Some(sp.end) })
+        }
+        "yesterday" => {
+            let yest = now.add_days(-1).ok()?;
+            let sp = span_day(yest.year(), yest.month() as u32, yest.day_of_month() as u32);
+            Some(DateRange { start: Some(sp.start), end: Some(sp.end) })
+        }
+        "this-year" | "thisyear" => {
+            let sp = span_year(y);
+            Some(DateRange { start: Some(sp.start), end: Some(sp.end) })
+        }
+        "last-year" | "lastyear" => {
+            let sp = span_year(y - 1);
+            Some(DateRange { start: Some(sp.start), end: Some(sp.end) })
+        }
+        _ => {
+            // `7d`, `30d`, `3m`, `1y` when prefixed with `date:`
+            let (num, unit) = s.split_at(s.len().saturating_sub(1));
+            let n: i32 = num.parse().ok().filter(|&n| n > 0)?;
+            let since = match unit {
+                "d" => now.add_days(-n).ok()?,
+                "w" => now.add_weeks(-n).ok()?,
+                "m" => now.add_months(-n).ok()?,
+                "y" => now.add_years(-n).ok()?,
+                _ => return None,
+            };
+            Some(DateRange { start: Some(since.to_unix()), end: None })
+        }
+    }
+}
+
+fn parse_date_range(text: &str, explicit: bool) -> Option<DateRange> {
+    if text.is_empty() {
+        return None;
+    }
+    if explicit {
+        if let Some(rel) = parse_relative_date(text) {
+            return Some(rel);
+        }
+    }
+    // Open-ended comparisons: `>=`, `<=`, `>`, `<`, trailing `+`
+    if let Some(rest) = text.strip_prefix(">=") {
+        let sp = parse_date_point(rest, true)?;
+        return Some(DateRange { start: Some(sp.start), end: None });
+    }
+    if let Some(rest) = text.strip_prefix("<=") {
+        let sp = parse_date_point(rest, true)?;
+        return Some(DateRange { start: None, end: Some(sp.end) });
+    }
+    if let Some(rest) = text.strip_prefix('>') {
+        let sp = parse_date_point(rest, true)?;
+        return Some(DateRange { start: Some(sp.end.saturating_add(1)), end: None });
+    }
+    if let Some(rest) = text.strip_prefix('<') {
+        let sp = parse_date_point(rest, true)?;
+        return Some(DateRange { start: None, end: Some(sp.start.saturating_sub(1)) });
+    }
+    if let Some(rest) = text.strip_suffix('+') {
+        let sp = parse_date_point(rest, true)?;
+        return Some(DateRange { start: Some(sp.start), end: None });
+    }
+    // Unambiguous `..` range: `22..26`, `2026-04..2027-03`, `2024..`, `..2022`
+    if let Some((a, b)) = text.split_once("..") {
+        let lo = if a.is_empty() { None } else { Some(parse_date_point(a, true)?) };
+        let hi = if b.is_empty() { None } else { Some(parse_date_point(b, true)?) };
+        if lo.is_none() && hi.is_none() {
+            return None;
+        }
+        if let (Some(l), Some(h)) = (lo, hi) {
+            if l.start > h.end {
+                return None;
+            }
+        }
+        return Some(DateRange { start: lo.map(|s| s.start), end: hi.map(|s| s.end) });
+    }
+    // Single date (checked before `-` split so `2026-04` and `2026-04-15` stay single dates)
+    if let Some(sp) = parse_date_point(text, explicit) {
+        return Some(DateRange { start: Some(sp.start), end: Some(sp.end) });
+    }
+    // Live-typing open range: `22-`, `2024-`, `04.26-`
+    if let Some(left) = text.strip_suffix('-') {
+        if let Some(sp) = parse_date_point(left, true) {
+            return Some(DateRange { start: Some(sp.start), end: None });
+        }
+    }
+    // Hyphen range: try every `-` split position (`22-26`, `04.26-03.27`, `2026-04-2027-03`, etc.)
+    for (idx, _) in text.match_indices('-') {
+        if idx == 0 || idx + 1 >= text.len() {
+            continue;
+        }
+        let a = &text[..idx];
+        let b = &text[idx + 1..];
+        if let (Some(lo), Some(hi)) = (parse_date_point(a, true), parse_date_point(b, true)) {
+            if lo.start <= hi.end {
+                return Some(DateRange { start: Some(lo.start), end: Some(hi.end) });
+            }
+        }
+    }
+    None
+}
+
+fn parse_clock_point(s: &str, allow_bare_hour: bool) -> Option<(u16, u16)> {
+    if let Some((hh, mm)) = s.split_once(':') {
+        let h = parse_u32_digits(hh, 1, 2)?;
+        let m = parse_u32_digits(mm, 2, 2)?;
+        if h <= 23 && m <= 59 {
+            let mins = (h * 60 + m) as u16;
+            return Some((mins, mins));
+        }
+        return None;
+    }
+    if allow_bare_hour {
+        let h = parse_u32_digits(s, 1, 2)?;
+        if h <= 23 {
+            return Some(((h * 60) as u16, (h * 60 + 59) as u16));
+        }
+    }
+    None
+}
+
+fn parse_time_range(text: &str, explicit: bool) -> Option<TimeRange> {
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix(">=") {
+        let (lo, _) = parse_clock_point(rest, explicit)?;
+        return Some(TimeRange { start: lo, end: 23 * 60 + 59 });
+    }
+    if let Some(rest) = text.strip_prefix("<=") {
+        let (_, hi) = parse_clock_point(rest, explicit)?;
+        return Some(TimeRange { start: 0, end: hi });
+    }
+    if let Some(rest) = text.strip_prefix('>') {
+        let (_, hi) = parse_clock_point(rest, explicit)?;
+        return Some(TimeRange { start: (hi + 1).min(23 * 60 + 59), end: 23 * 60 + 59 });
+    }
+    if let Some(rest) = text.strip_prefix('<') {
+        let (lo, _) = parse_clock_point(rest, explicit)?;
+        return Some(TimeRange { start: 0, end: lo.saturating_sub(1) });
+    }
+    if let Some((a, b)) = text.split_once("..").or_else(|| text.split_once('-')) {
+        let (lo, _) = parse_clock_point(a, explicit)?;
+        let (_, hi) = parse_clock_point(b, explicit)?;
+        return Some(TimeRange { start: lo, end: hi });
+    }
+    if explicit {
+        let (lo, hi) = parse_clock_point(text, true)?;
+        return Some(TimeRange { start: lo, end: hi });
+    }
+    None
+}
+
+/// Fallback date inference for unindexed files without `mtime` in SQLite.
+/// Extracts `YYYY-MM-DD`, `YYYYMMDD`, or a `/YYYY/` folder component from `path_lower`.
+fn infer_date_bounds_from_path(path_lower: &str) -> Option<(i64, i64)> {
+    let bytes = path_lower.as_bytes();
+    let is_sep = |b: u8| !b.is_ascii_digit();
+    // Look for `YYYY-MM-DD` / `YYYY_MM_DD` / `YYYYMMDD` in filename first, then full path.
+    let mut best_year: Option<i32> = None;
+    for i in 0..bytes.len() {
+        if i > 0 && !is_sep(bytes[i - 1]) {
+            continue;
+        }
+        if i + 4 <= bytes.len() && bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            let y: i32 = path_lower[i..i + 4].parse().ok()?;
+            if !(1900..=2099).contains(&y) {
+                continue;
+            }
+            // `YYYYMMDD`
+            if i + 8 <= bytes.len()
+                && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
+                && (i + 8 == bytes.len() || is_sep(bytes[i + 8]))
+            {
+                let m: u32 = path_lower[i + 4..i + 6].parse().ok()?;
+                let d: u32 = path_lower[i + 6..i + 8].parse().ok()?;
+                if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                    let sp = span_day(y, m, d);
+                    return Some((sp.start, sp.end));
+                }
+            }
+            // `YYYY-MM-DD` or `YYYY_MM_DD`
+            if i + 10 <= bytes.len()
+                && matches!(bytes[i + 4], b'-' | b'_' | b'.')
+                && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+                && bytes[i + 7] == bytes[i + 4]
+                && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+                && (i + 10 == bytes.len() || is_sep(bytes[i + 10]))
+            {
+                let m: u32 = path_lower[i + 5..i + 7].parse().ok()?;
+                let d: u32 = path_lower[i + 8..i + 10].parse().ok()?;
+                if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                    let sp = span_day(y, m, d);
+                    return Some((sp.start, sp.end));
+                }
+            }
+            if i + 4 == bytes.len() || is_sep(bytes[i + 4]) {
+                best_year = Some(y);
+            }
+        }
+    }
+    best_year.map(|y| {
+        let sp = span_year(y);
+        (sp.start, sp.end)
+    })
+}
+
+fn parse_computed_tag(s: &str) -> Option<ComputedTag> {
+    match s {
+        "solo" => Some(ComputedTag::Faces(FaceCount::Exact(1))),
+        "duo" => Some(ComputedTag::Faces(FaceCount::Exact(2))),
+        "group" => Some(ComputedTag::Faces(FaceCount::AtLeast(3))),
+        "nofaces" => Some(ComputedTag::Faces(FaceCount::Exact(0))),
+        "spring" | "frühling" | "fruehling" => Some(ComputedTag::Months(MonthRange { start: 3, end: 5 })),
+        "summer" | "sommer" => Some(ComputedTag::Months(MonthRange { start: 6, end: 8 })),
+        "autumn" | "fall" | "herbst" => Some(ComputedTag::Months(MonthRange { start: 9, end: 11 })),
+        "winter" => Some(ComputedTag::Months(MonthRange { start: 12, end: 2 })),
+        "morning" => Some(ComputedTag::Time(TimeRange { start: 5 * 60, end: 11 * 60 + 59 })),
+        "afternoon" => Some(ComputedTag::Time(TimeRange { start: 12 * 60, end: 17 * 60 + 59 })),
+        "evening" => Some(ComputedTag::Time(TimeRange { start: 18 * 60, end: 21 * 60 + 59 })),
+        "night" => Some(ComputedTag::Time(TimeRange { start: 22 * 60, end: 4 * 60 + 59 })),
+        _ => parse_month_range(s, false).map(ComputedTag::Months),
+    }
+}
+
+fn parse_month_name(s: &str, allow_numeric: bool) -> Option<u8> {
+    match s {
+        "jan" | "january" | "januar" => Some(1),
+        "feb" | "february" | "februar" => Some(2),
+        "mar" | "march" | "märz" | "maerz" | "mär" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" | "mai" => Some(5),
+        "jun" | "june" | "juni" => Some(6),
+        "jul" | "july" | "juli" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" | "okt" | "oktober" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" | "dez" | "dezember" => Some(12),
+        _ if allow_numeric => parse_u32_digits(s, 1, 2).filter(|m| (1..=12).contains(m)).map(|m| m as u8),
+        _ => None,
+    }
+}
+
+fn parse_season_range(s: &str) -> Option<MonthRange> {
+    match s {
+        "spring" | "frühling" | "fruehling" => Some(MonthRange { start: 3, end: 5 }),
+        "summer" | "sommer" => Some(MonthRange { start: 6, end: 8 }),
+        "autumn" | "fall" | "herbst" => Some(MonthRange { start: 9, end: 11 }),
+        "winter" => Some(MonthRange { start: 12, end: 2 }),
+        _ => None,
+    }
+}
+
+fn parse_month_range(s: &str, allow_numeric: bool) -> Option<MonthRange> {
+    if let Some(season) = parse_season_range(s) {
+        return Some(season);
+    }
+    if let Some(m) = parse_month_name(s, allow_numeric) {
+        return Some(MonthRange { start: m, end: m });
+    }
+    if let Some((a, b)) = s.split_once("..").or_else(|| s.split_once('-')) {
+        let start = parse_month_name(a, allow_numeric)?;
+        let end = parse_month_name(b, allow_numeric)?;
+        return Some(MonthRange { start, end });
+    }
+    None
+}
+
+/// Unambiguous bare month names or month ranges (skips ambiguous English words like bare `may`/`march`).
+fn parse_bare_month_or_range(s: &str) -> Option<MonthRange> {
+    if let Some((a, b)) = s.split_once("..").or_else(|| s.split_once('-')) {
+        let start = parse_month_name(a, false)?;
+        let end = parse_month_name(b, false)?;
+        return Some(MonthRange { start, end });
+    }
+    let m = match s {
+        "january" | "januar" => 1,
+        "february" | "februar" => 2,
+        "märz" | "maerz" => 3,
+        "april" => 4,
+        "mai" => 5,
+        "june" | "juni" => 6,
+        "july" | "juli" => 7,
+        "august" => 8,
+        "september" => 9,
+        "october" | "oktober" => 10,
+        "november" => 11,
+        "december" | "dezember" => 12,
+        _ => return None,
+    };
+    Some(MonthRange { start: m, end: m })
+}
+
+fn infer_month_from_path(path_lower: &str) -> Option<u8> {
+    let bytes = path_lower.as_bytes();
+    let is_sep = |b: u8| !b.is_ascii_digit();
+    for i in 0..bytes.len() {
+        if i > 0 && !is_sep(bytes[i - 1]) {
+            continue;
+        }
+        if i + 4 <= bytes.len() && bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            let y: i32 = path_lower[i..i + 4].parse().ok()?;
+            if !(1900..=2099).contains(&y) {
+                continue;
+            }
+            if i + 8 <= bytes.len()
+                && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
+                && (i + 8 == bytes.len() || is_sep(bytes[i + 8]))
+            {
+                let m: u32 = path_lower[i + 4..i + 6].parse().ok()?;
+                let d: u32 = path_lower[i + 6..i + 8].parse().ok()?;
+                if (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
+                    return Some(m as u8);
+                }
+            }
+            if i + 7 <= bytes.len()
+                && matches!(bytes[i + 4], b'-' | b'_' | b'.')
+                && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+                && (i + 7 == bytes.len() || is_sep(bytes[i + 7]))
+            {
+                let m: u32 = path_lower[i + 5..i + 7].parse().ok()?;
+                if (1..=12).contains(&m) {
+                    return Some(m as u8);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_face_count(text: &str) -> Option<FaceCount> {
@@ -466,16 +1097,99 @@ fn parse_face_count(text: &str) -> Option<FaceCount> {
 
 // ── interactive completion helpers ───────────────────────────────────────
 
+/// Interactive hint/offer when the active token in `/` is a date, range, month,
+/// time, or bare 2-digit year (e.g. typing `26` offers `date:26` · `year 2026`).
+pub fn date_suggestion(active: &str) -> Option<(String, String)> {
+    let raw = active.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    // Bare 2-digit number (e.g. `26`) → offer explicit `date:26` so user can Tab-accept year 2026.
+    if lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_digit()) {
+        let y = parse_year(&lower, true)?;
+        return Some((format!("date:{lower}"), format!("year {y} (Tab)")));
+    }
+    // Check explicit `date:`/`when:`/`year:`/`month:`/`time:` or bare date/range/month/time.
+    let (explicit_date, date_body) = if let Some(rest) = lower
+        .strip_prefix("date:")
+        .or_else(|| lower.strip_prefix("when:"))
+        .or_else(|| lower.strip_prefix("year:"))
+    {
+        (true, rest)
+    } else {
+        (false, lower.as_str())
+    };
+    if let Some(dr) = parse_date_range(date_body, explicit_date) {
+        let fmt = |ts: i64| {
+            glib::DateTime::from_unix_local(ts)
+                .ok()
+                .and_then(|dt| dt.format("%Y-%m-%d").ok())
+                .map_or_else(|| ts.to_string(), |s| s.to_string())
+        };
+        let desc = match (dr.start, dr.end) {
+            (Some(a), Some(b)) => {
+                let (fa, fb) = (fmt(a), fmt(b));
+                if fa == fb { format!("date filter: {fa}") } else { format!("date filter: {fa} … {fb}") }
+            }
+            (Some(a), None) => format!("date filter: from {}", fmt(a)),
+            (None, Some(b)) => format!("date filter: up to {}", fmt(b)),
+            (None, None) => return None,
+        };
+        return Some((raw.to_string(), desc));
+    }
+    if let Some(rest) = lower.strip_prefix("month:") {
+        if let Some(mr) = parse_month_range(rest, true) {
+            return Some((raw.to_string(), format_month_hint(mr)));
+        }
+    }
+    if let Some(mr) = parse_bare_month_or_range(&lower) {
+        return Some((raw.to_string(), format_month_hint(mr)));
+    }
+    let (explicit_time, time_body) = match lower.strip_prefix("time:") {
+        Some(rest) => (true, rest),
+        None => (false, lower.as_str()),
+    };
+    if let Some(tr) = parse_time_range(time_body, explicit_time) {
+        let desc = format!(
+            "time filter: {:02}:{:02} … {:02}:{:02}",
+            tr.start / 60,
+            tr.start % 60,
+            tr.end / 60,
+            tr.end % 60
+        );
+        return Some((raw.to_string(), desc));
+    }
+    None
+}
+
+fn format_month_hint(mr: MonthRange) -> String {
+    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let a = NAMES[(mr.start.clamp(1, 12) - 1) as usize];
+    let b = NAMES[(mr.end.clamp(1, 12) - 1) as usize];
+    if mr.start == mr.end {
+        format!("month filter: {a} (all years)")
+    } else {
+        format!("month filter: {a}–{b} (all years)")
+    }
+}
+
 /// The active partial token at the end of `input`, as `(byte_start, token)`.
 pub fn active_token(input: &str) -> (usize, &str) {
     let mut start = 0;
     let mut in_quotes = false;
+    let mut prev: Option<char> = None;
     for (idx, c) in input.char_indices() {
         if c == '"' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && (c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | ',' | '-' | '!')) {
-            start = idx + c.len_utf8();
+        } else if !in_quotes {
+            let leading_not = c == '-'
+                && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '|' | '&' | ',' | '!' | '-'));
+            if c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | ',' | '!') || leading_not {
+                start = idx + c.len_utf8();
+            }
         }
+        prev = Some(c);
     }
     (start, &input[start..])
 }
@@ -605,10 +1319,130 @@ mod tests {
     fn completion_helpers() {
         assert_eq!(active_token("@alice #be"), (7, "#be"));
         assert_eq!(active_token("@alice,"), (7, ""));
+        assert_eq!(active_token("@alice -blur"), (8, "blur"));
+        assert_eq!(active_token("@jonas 22-26"), (7, "22-26"));
+        assert_eq!(active_token("@jonas 04.26-03.27"), (7, "04.26-03.27"));
+        assert_eq!(date_suggestion("26").map(|(t, _)| t), Some("date:26".into()));
+        assert!(date_suggestion("2026").is_some_and(|(_, d)| d.contains("2026-01-01")));
+        assert!(date_suggestion("04.26-03.27").is_some_and(|(_, d)| d.contains("2026-04-01") && d.contains("2027-03-31")));
         assert_eq!(apply_completion("@al", "@alice", false), "@alice ");
         assert_eq!(apply_completion("@al", "@alice", true), "@alice,");
         assert_eq!(apply_completion("@alice ", "@bob", true), "@alice | @bob ");
         assert_eq!(format_facet('@', "anna marie"), "@\"anna marie\"");
         assert_eq!(format_facet('#', "sunset"), "#sunset");
+    }
+
+    #[test]
+    fn date_and_time_ranges() {
+        let p = Path::new("/pics/IMG_0001.jpg");
+        let with_date = |y: i32, m: u32, d: u32, hh: i32, mm: i32| {
+            let mut im = meta(&["Jonas"], &["beach"], "", 1);
+            im.mtime = Some(local_ts(y, m, d, hh, mm, 0));
+            im
+        };
+
+        let m_2021 = with_date(2021, 11, 15, 14, 0);
+        let m_2022 = with_date(2022, 6, 1, 19, 30);
+        let m_2026_mar = with_date(2026, 3, 20, 10, 0);
+        let m_2026_apr = with_date(2026, 4, 15, 21, 15);
+        let m_2027_mar = with_date(2027, 3, 31, 23, 0);
+        let m_2027_apr = with_date(2027, 4, 1, 1, 30);
+
+        // User examples: `jonas 22-26` and `04.26-03.27`
+        let q = Query::parse("jonas 22-26");
+        assert!(!q.matches(p, Some(&m_2021)));
+        assert!(q.matches(p, Some(&m_2022)));
+        assert!(q.matches(p, Some(&m_2026_apr)));
+        assert!(!q.matches(p, Some(&m_2027_mar)));
+
+        let q = Query::parse("@jonas 04.26-03.27");
+        assert!(!q.matches(p, Some(&m_2026_mar)));
+        assert!(q.matches(p, Some(&m_2026_apr)));
+        assert!(q.matches(p, Some(&m_2027_mar)));
+        assert!(!q.matches(p, Some(&m_2027_apr)));
+
+        // Single years, months, days, ISO & EU formats
+        assert!(Query::parse("2026").matches(p, Some(&m_2026_apr)));
+        assert!(!Query::parse("2026").matches(p, Some(&m_2022)));
+        assert!(Query::parse("04.26").matches(p, Some(&m_2026_apr)));
+        assert!(!Query::parse("04.26").matches(p, Some(&m_2026_mar)));
+        assert!(Query::parse("2026-04").matches(p, Some(&m_2026_apr)));
+        assert!(Query::parse("15.04.26").matches(p, Some(&m_2026_apr)));
+        assert!(Query::parse("2026-04-15").matches(p, Some(&m_2026_apr)));
+        assert!(Query::parse("2026-04-2027-03").matches(p, Some(&m_2027_mar)));
+        assert!(Query::parse("2026-04..2027-03").matches(p, Some(&m_2026_apr)));
+        assert!(Query::parse(">=2026").matches(p, Some(&m_2027_mar)));
+        assert!(!Query::parse(">=2026").matches(p, Some(&m_2022)));
+        assert!(Query::parse("<2022").matches(p, Some(&m_2021)));
+        assert!(!Query::parse("<2022").matches(p, Some(&m_2022)));
+        assert!(Query::parse("22-").matches(p, Some(&m_2026_apr))); // live typing open range
+        assert!(Query::parse("date:22").matches(p, Some(&m_2022)));
+        assert!(Query::parse("-2022").matches(p, Some(&m_2026_apr)));
+        assert!(!Query::parse("-2022").matches(p, Some(&m_2022)));
+
+        // Time-of-day ranges (including wraparound night range)
+        let evening = Query::parse("18:00-22:00");
+        assert!(evening.matches(p, Some(&m_2022)));
+        assert!(evening.matches(p, Some(&m_2026_apr)));
+        assert!(!evening.matches(p, Some(&m_2026_mar)));
+
+        let night = Query::parse("22:00-03:00");
+        assert!(night.matches(p, Some(&m_2027_mar)));
+        assert!(night.matches(p, Some(&m_2027_apr)));
+        assert!(!night.matches(p, Some(&m_2022)));
+
+        // Unindexed path fallback
+        assert!(Query::parse("22-26").matches(Path::new("/Bilder/2024/IMG_20240512_1000.jpg"), None));
+        assert!(!Query::parse("22-26").matches(Path::new("/Bilder/2019/IMG_20190512_1000.jpg"), None));
+    }
+
+    #[test]
+    fn virtual_tags_and_recurring_months() {
+        let p = Path::new("/pics/IMG_0001.jpg");
+        let shot = |faces: usize, y: i32, m: u32, d: u32, hh: i32| {
+            let mut im = meta(&["Jonas"], &["beach"], "", faces);
+            im.mtime = Some(local_ts(y, m, d, hh, 15, 0));
+            im
+        };
+
+        let solo_jan = shot(1, 2023, 1, 10, 9);
+        let duo_jul = shot(2, 2025, 7, 20, 19);
+        let group_dec = shot(4, 2022, 12, 24, 23);
+        let empty_oct = shot(0, 2026, 10, 5, 14);
+
+        // Hardcoded face-count tags
+        assert!(Query::parse("@jonas #solo").matches(p, Some(&solo_jan)));
+        assert!(!Query::parse("@jonas #solo").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("#duo").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("#group").matches(p, Some(&group_dec)));
+        assert!(Query::parse("#nofaces").matches(p, Some(&empty_oct)));
+        assert!(Query::parse("#solo,duo").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("#solo,duo").matches(p, Some(&duo_jul)));
+        assert!(!Query::parse("#solo,duo").matches(p, Some(&group_dec)));
+
+        // Recurring months (EN + DE + ranges) across years
+        assert!(Query::parse("january").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("januar").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("#jan").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("month:1").matches(p, Some(&solo_jan)));
+        assert!(!Query::parse("january").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("dec-feb").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("dec-feb").matches(p, Some(&group_dec)));
+        assert!(!Query::parse("dec-feb").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("month:12-2").matches(p, Some(&solo_jan)));
+
+        // Seasons & time-of-day tags
+        assert!(Query::parse("#winter").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("#winter").matches(p, Some(&group_dec)));
+        assert!(Query::parse("#summer").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("#autumn").matches(p, Some(&empty_oct)));
+        assert!(Query::parse("#morning").matches(p, Some(&solo_jan)));
+        assert!(Query::parse("#evening").matches(p, Some(&duo_jul)));
+        assert!(Query::parse("#night").matches(p, Some(&group_dec)));
+        assert!(Query::parse("#afternoon").matches(p, Some(&empty_oct)));
+
+        // Composed with year range
+        assert!(Query::parse("@jonas #solo #jan 22-26").matches(p, Some(&solo_jan)));
+        assert!(!Query::parse("@jonas #solo #jan 24-26").matches(p, Some(&solo_jan)));
     }
 }

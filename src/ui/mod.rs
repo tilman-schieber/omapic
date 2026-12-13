@@ -864,7 +864,13 @@ impl App {
     fn scroll_to_selected(&self) {
         if let Some(position) = self.selected_position() {
             self.syncing.set(true);
-            self.grid.scroll_to(position as u32, gtk::ListScrollFlags::FOCUS, None);
+            // Never steal keyboard focus from an open filter / palette / people overlay.
+            let flags = if self.palette.is_open() || self.people.is_open() {
+                gtk::ListScrollFlags::NONE
+            } else {
+                gtk::ListScrollFlags::FOCUS
+            };
+            self.grid.scroll_to(position as u32, flags, None);
             self.syncing.set(false);
         }
     }
@@ -1939,7 +1945,22 @@ impl App {
     }
 
     fn key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
-        if self.palette.is_open() || self.people.is_open() {
+        if self.palette.is_open() {
+            let focused_here = GtkWindowExt::focus(&self.window)
+                .is_some_and(|w| w == self.palette.root || w.is_ancestor(&self.palette.root));
+            if !focused_here {
+                self.palette.focus();
+                return self.palette.handle_key(key, state);
+            }
+            return glib::Propagation::Proceed;
+        }
+        if self.people.is_open() {
+            let focused_here = GtkWindowExt::focus(&self.window)
+                .is_some_and(|w| w == self.people.root || w.is_ancestor(&self.people.root));
+            if !focused_here {
+                self.people.focus();
+                return self.people.handle_key(key, state);
+            }
             return glib::Propagation::Proceed;
         }
         let handled = self.handle_key(key, state);

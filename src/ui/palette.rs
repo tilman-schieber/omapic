@@ -54,10 +54,12 @@ pub struct FilterSnapshot {
     pub facets: Vec<Facet>,
 }
 
-const FILTER_SYNTAX: &str = "space = AND · , or | = OR · - = NOT · @person · #tag · loc:place · d:caption · faces:1";
+const FILTER_SYNTAX: &str = "space = AND · , | = OR · - = NOT · @person · #tag #solo #duo · loc: · 22-26 · 04.26-03.27 · january";
 
 pub struct Palette {
+    /// Full-window transparent modal backdrop added to the `gtk::Overlay`.
     pub root: gtk::Box,
+    card: gtk::Box,
     title: gtk::Label,
     entry: gtk::Entry,
     list_scroller: gtk::ScrolledWindow,
@@ -74,6 +76,8 @@ pub struct Palette {
     offers: RefCell<Vec<(String, String)>>,
     /// Facet tokens currently listed in `Filter` mode (formatted as `@name` / `#tag`).
     filter_tokens: RefCell<Vec<String>>,
+    /// Cached facets from the last grid filter pass so autocomplete stays instant during the 500ms grace period.
+    last_facets: RefCell<Vec<Facet>>,
     on_filter_change: RefCell<Option<Box<dyn Fn(&str) -> FilterSnapshot>>>,
     /// Rows currently displayed in `Dir` mode.
     dir_rows: RefCell<Vec<DirRow>>,
@@ -96,11 +100,18 @@ impl Palette {
     pub fn new(commands: Vec<&'static str>, help_columns: (&str, &str)) -> Rc<Self> {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Fill)
+            .valign(gtk::Align::Fill)
+            .hexpand(true)
+            .vexpand(true)
+            .visible(false)
+            .build();
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
             .margin_top(40)
             .width_request(660)
-            .visible(false)
             .focusable(true)
             .css_classes(["palette"])
             .build();
@@ -142,11 +153,13 @@ impl Palette {
             hint.upcast_ref(),
         ];
         for w in parts {
-            root.append(w);
+            card.append(w);
         }
+        root.append(&card);
 
         let palette = Rc::new(Palette {
             root,
+            card,
             title,
             entry,
             list_scroller,
@@ -159,6 +172,7 @@ impl Palette {
             filtered: RefCell::default(),
             offers: RefCell::default(),
             filter_tokens: RefCell::default(),
+            last_facets: RefCell::default(),
             on_filter_change: RefCell::default(),
             dir_rows: RefCell::default(),
             dir_recent: RefCell::default(),
@@ -206,6 +220,31 @@ impl Palette {
             weak.upgrade().map_or(glib::Propagation::Proceed, |p| p.key(key, state))
         });
         palette.root.add_controller(keys);
+
+        // Full-window backdrop catches clicks outside the card (or anywhere in Help)
+        // so clicks never leak to the grid or steal focus and soft-lock the overlay.
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click.set_button(0);
+        let weak = Rc::downgrade(&palette);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(p) = weak.upgrade() else { return };
+            if !p.is_open() {
+                return;
+            }
+            let in_card = p.card.compute_bounds(&p.root).is_some_and(|b| {
+                b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32))
+            });
+            if p.mode.get() == Mode::Help || !in_card {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if p.mode.get() == Mode::Filter {
+                    p.accept(false);
+                } else {
+                    p.close();
+                }
+            }
+        });
+        palette.root.add_controller(click);
         palette
     }
 
@@ -221,6 +260,20 @@ impl Palette {
         self.mode.get() != Mode::Closed
     }
 
+    pub fn focus(&self) {
+        let has_entry = !matches!(self.mode.get(), Mode::Closed | Mode::Help | Mode::Confirm { .. });
+        if has_entry {
+            self.entry.grab_focus();
+            self.entry.set_position(-1);
+        } else {
+            self.card.grab_focus();
+        }
+    }
+
+    pub fn handle_key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        self.key(key, state)
+    }
+
     pub fn open_commands(&self) {
         self.show(Mode::Commands, "", "");
         self.refilter();
@@ -228,7 +281,7 @@ impl Palette {
 
     pub fn open_help(&self) {
         self.show(Mode::Help, "keys", "");
-        self.root.grab_focus();
+        self.card.grab_focus();
     }
 
     /// Ask for a line of text. Resolves to `None` when cancelled.
@@ -320,7 +373,7 @@ impl Palette {
         self.show(Mode::Confirm { default }, &format!("{question} {choices}"), "");
         self.detail.set_label(detail);
         self.detail.set_visible(!detail.is_empty());
-        self.root.grab_focus();
+        self.card.grab_focus();
         let answer = rx.recv().await.ok().flatten()?;
         Some(answer == "y")
     }
@@ -334,7 +387,7 @@ impl Palette {
         self.entry.set_visible(has_entry);
         self.list_scroller.set_visible(has_list);
         self.help.set_visible(mode == Mode::Help);
-        self.root.set_width_request(if mode == Mode::Help { -1 } else { 660 });
+        self.card.set_width_request(if mode == Mode::Help { -1 } else { 660 });
         self.detail.set_visible(false);
         self.hint.set_label(match mode {
             Mode::Prompt { complete_dirs: true } => "enter accept · tab complete · esc cancel",
@@ -350,7 +403,7 @@ impl Palette {
             Mode::Pick { immediate: true } => "↑↓ pick preset · or type px · enter accept · esc cancel",
             Mode::Pick { immediate: false } => "↑↓ pick a line to edit · enter run · esc cancel",
             Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
-            Mode::Help => "any key to close · Ctrl+K → Open full manual (browser)",
+            Mode::Help => "any key or click to close · Ctrl+K → Open full manual (browser)",
             _ => "",
         });
         self.hint.set_visible(!self.hint.label().is_empty());
@@ -374,6 +427,7 @@ impl Palette {
         self.reply.take();
         self.dir_reply.take();
         self.on_filter_change.take();
+        self.last_facets.borrow_mut().clear();
         self.root.set_visible(false);
         if let Some(w) = &*self.focus_return.borrow() {
             w.grab_focus();
@@ -429,10 +483,13 @@ impl Palette {
     // ── faceted live filter ──────────────────────────────────────────────
 
     fn schedule_refresh_filter(self: &Rc<Self>) {
+        // Keep facet autocomplete instant from the cached list; defer the heavy
+        // grid re-filter until 500ms after the user pauses typing.
+        self.render_filter_facets(&self.entry.text());
         let generation = self.filter_generation.get().wrapping_add(1);
         self.filter_generation.set(generation);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(std::time::Duration::from_millis(45), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
             if let Some(p) = weak.upgrade() {
                 if p.mode.get() == Mode::Filter && p.filter_generation.get() == generation {
                     p.refresh_filter();
@@ -443,7 +500,6 @@ impl Palette {
 
     fn refresh_filter(&self) {
         self.filter_generation.set(self.filter_generation.get().wrapping_add(1));
-        const FACET_MAX: usize = 36;
         let text = self.entry.text().to_string();
         let snapshot = {
             let cb = self.on_filter_change.borrow();
@@ -452,8 +508,13 @@ impl Palette {
         let Some(snapshot) = snapshot else { return };
         self.title.set_label(&snapshot.title);
         self.title.set_visible(!snapshot.title.is_empty());
+        self.last_facets.replace(snapshot.facets);
+        self.render_filter_facets(&text);
+    }
 
-        let (_, active) = query::active_token(&text);
+    fn render_filter_facets(&self, text: &str) {
+        const FACET_MAX: usize = 36;
+        let (_, active) = query::active_token(text);
         let active_lower = active.to_lowercase();
         let (want_sigil, needle) = if let Some(rest) = active_lower.strip_prefix('@') {
             (Some('@'), rest.trim_start_matches('"'))
@@ -477,8 +538,8 @@ impl Palette {
             (None, active_lower.trim_start_matches('"'))
         };
 
-        let mut matching: Vec<&Facet> = snapshot
-            .facets
+        let cached = self.last_facets.borrow();
+        let mut matching: Vec<&Facet> = cached
             .iter()
             .filter(|f| want_sigil.is_none_or(|s| f.sigil == s))
             .filter(|f| needle.is_empty() || f.name.contains(needle))
@@ -493,7 +554,11 @@ impl Palette {
         matching.truncate(FACET_MAX);
 
         self.list.remove_all();
-        let mut tokens = Vec::with_capacity(matching.len());
+        let mut tokens = Vec::with_capacity(matching.len() + 1);
+        if let Some((token, note)) = query::date_suggestion(active) {
+            self.append_note_row(&token, &note);
+            tokens.push(token);
+        }
         for facet in matching {
             let formatted = query::format_facet(facet.sigil, &facet.name);
             let note = if facet.from_selected {
@@ -900,8 +965,8 @@ impl Palette {
         let listing = matches!(mode, Mode::Commands | Mode::Pick { .. } | Mode::Dir { .. } | Mode::Filter);
         match key {
             gdk::Key::Escape => self.close(),
-            gdk::Key::Return | gdk::Key::KP_Enter if shift && matches!(mode, Mode::Dir { .. }) => {
-                self.accept(true);
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                self.accept(shift && matches!(mode, Mode::Dir { .. }));
             }
             gdk::Key::Down if listing => self.move_row(1),
             gdk::Key::Up if listing && !alt => self.move_row(-1),

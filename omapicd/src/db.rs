@@ -151,6 +151,7 @@ impl Db {
                      id          INTEGER PRIMARY KEY,
                      path        TEXT NOT NULL UNIQUE,
                      mtime       INTEGER,
+                     taken_at    INTEGER,
                      size        INTEGER,
                      quick_hash  TEXT,
                      caption     TEXT,
@@ -215,6 +216,7 @@ impl Db {
 
         // Idempotent column upgrades in case a minimal DB was created earlier.
         let additions = [
+            "ALTER TABLE images ADD COLUMN taken_at INTEGER",
             "ALTER TABLE images ADD COLUMN quick_hash TEXT",
             "ALTER TABLE images ADD COLUMN lat REAL",
             "ALTER TABLE images ADD COLUMN lon REAL",
@@ -418,6 +420,29 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn save_taken_at(&self, image_id: i64, taken_at: Option<i64>) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE images SET taken_at = ?1 WHERE id = ?2", params![taken_at, image_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Images whose `taken_at` hasn't been populated yet (`taken_at IS NULL`).
+    pub fn images_needing_taken_at(&self) -> Result<Vec<(i64, PathBuf, Option<i64>)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path, mtime FROM images WHERE taken_at IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?), r.get::<_, Option<i64>>(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(rows)
     }
 
     /// Images whose EXIF GPS hasn't been checked yet (`location IS NULL`).

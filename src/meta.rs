@@ -172,13 +172,19 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
 
     let has_loc = has_column(&conn, "images", "location");
     let has_mtime = has_column(&conn, "images", "mtime");
+    let has_taken = has_column(&conn, "images", "taken_at");
     const CHUNK: usize = 400;
     for chunk in paths.chunks(CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let loc_expr = if has_loc { "COALESCE(location, '')" } else { "''" };
-        let mtime_expr = if has_mtime { "mtime" } else { "NULL" };
+        let time_expr = match (has_taken, has_mtime) {
+            (true, true) => "COALESCE(taken_at, mtime)",
+            (true, false) => "taken_at",
+            (false, true) => "mtime",
+            (false, false) => "NULL",
+        };
         let sql = format!(
-            "SELECT id, path, COALESCE(caption, ''), {loc_expr}, {mtime_expr} FROM images WHERE path IN ({placeholders})"
+            "SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr} FROM images WHERE path IN ({placeholders})"
         );
         let Ok(mut stmt) = conn.prepare(&sql) else { return out };
         let path_strs: Vec<String> = chunk.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -328,13 +334,19 @@ pub fn load_library(db_path: &Path) -> Result<Vec<(PathBuf, ImageMeta)>, String>
     {
         let loc_expr = if has_column(&conn, "images", "location") { "COALESCE(location, '')" } else { "''" };
         let has_mtime = has_column(&conn, "images", "mtime");
-        let mtime_expr = if has_mtime { "mtime" } else { "NULL" };
-        let order_sql = if has_mtime {
-            "ORDER BY COALESCE(mtime, 0) DESC, path DESC"
-        } else {
-            "ORDER BY path DESC"
+        let has_taken = has_column(&conn, "images", "taken_at");
+        let time_expr = match (has_taken, has_mtime) {
+            (true, true) => "COALESCE(taken_at, mtime)",
+            (true, false) => "taken_at",
+            (false, true) => "mtime",
+            (false, false) => "NULL",
         };
-        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr}, {mtime_expr} FROM images {order_sql}");
+        let order_sql = if has_taken || has_mtime {
+            format!("ORDER BY COALESCE({time_expr}, 0) DESC, path DESC")
+        } else {
+            "ORDER BY path DESC".to_string()
+        };
+        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr} FROM images {order_sql}");
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("cannot read index: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -535,7 +547,14 @@ pub fn compute_facets<'a>(
     let mut people: HashMap<&'a str, usize> = HashMap::new();
     let mut tags: HashMap<&'a str, usize> = HashMap::new();
     let mut locs: HashMap<&'a str, usize> = HashMap::new();
+    let (mut solo, mut duo, mut group, mut nofaces) = (0usize, 0usize, 0usize, 0usize);
     for meta in metas.into_iter().flatten() {
+        match meta.face_count {
+            0 => nofaces += 1,
+            1 => solo += 1,
+            2 => duo += 1,
+            _ => group += 1,
+        }
         for p in &meta.people {
             *people.entry(p.as_str()).or_insert(0) += 1;
         }
@@ -554,6 +573,11 @@ pub fn compute_facets<'a>(
                     *locs.entry(part).or_insert(0) += 1;
                 }
             }
+        }
+    }
+    for (name, count) in [("solo", solo), ("duo", duo), ("group", group), ("nofaces", nofaces)] {
+        if count > 0 {
+            tags.entry(name).and_modify(|c| *c = (*c).max(count)).or_insert(count);
         }
     }
     let mut out = Vec::with_capacity(people.len() + tags.len() + locs.len());

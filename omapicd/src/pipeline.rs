@@ -228,6 +228,12 @@ impl Engines {
         } else {
             let _ = db.save_location(image_id, None, None, "");
         }
+        let mtime = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        let _ = db.save_taken_at(image_id, geo::resolve_taken_at(path, mtime));
         db.save_stage1(image_id, &faces, &tags)?;
         Ok((faces.len(), tags.len()))
     }
@@ -476,4 +482,30 @@ pub fn backfill_locations(db: &mut Db) -> Result<(usize, usize), String> {
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok((total, found))
+}
+
+/// Fast pass to populate `taken_at` (EXIF DateTimeOriginal → filename date → folder/mtime)
+/// for all indexed images that don't have it yet.
+pub fn backfill_dates(db: &mut Db) -> Result<(usize, usize), String> {
+    let pending = db.images_needing_taken_at()?;
+    if pending.is_empty() {
+        return Ok((0, 0));
+    }
+    let total = pending.len();
+    let mut results = Vec::with_capacity(total);
+    let mut changed_from_mtime = 0usize;
+    for (id, path, mtime) in pending {
+        let taken = geo::resolve_taken_at(&path, mtime);
+        if taken != mtime {
+            changed_from_mtime += 1;
+        }
+        results.push((id, taken));
+    }
+    let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    for (id, taken) in results {
+        tx.execute("UPDATE images SET taken_at = ?1 WHERE id = ?2", rusqlite::params![taken, id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((total, changed_from_mtime))
 }

@@ -42,7 +42,9 @@ enum Mode {
 }
 
 pub struct PeopleOverlay {
+    /// Full-window transparent modal backdrop added to the `gtk::Overlay`.
     pub root: gtk::Box,
+    card: gtk::Box,
     title: gtk::Label,
     crops: gtk::Box,
     entry: gtk::Entry,
@@ -64,11 +66,18 @@ impl PeopleOverlay {
     pub fn new() -> Rc<Self> {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Fill)
+            .valign(gtk::Align::Fill)
+            .hexpand(true)
+            .vexpand(true)
+            .visible(false)
+            .build();
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
             .margin_top(40)
             .width_request(620)
-            .visible(false)
             .focusable(true)
             .css_classes(["palette", "people-overlay"])
             .build();
@@ -85,7 +94,7 @@ impl PeopleOverlay {
             .css_classes(["palette-entry"])
             .build();
         let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::Browse)
+            .selection_mode(gtk::SelectionMode::Single)
             .css_classes(["palette-list"])
             .build();
         let list_scroller = gtk::ScrolledWindow::builder()
@@ -96,14 +105,16 @@ impl PeopleOverlay {
             .build();
         let hint = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["palette-hint"]).build();
 
-        root.append(&title);
-        root.append(&crops);
-        root.append(&entry);
-        root.append(&list_scroller);
-        root.append(&hint);
+        card.append(&title);
+        card.append(&crops);
+        card.append(&entry);
+        card.append(&list_scroller);
+        card.append(&hint);
+        root.append(&card);
 
         let overlay = Rc::new(PeopleOverlay {
             root,
+            card,
             title,
             crops,
             entry,
@@ -148,6 +159,25 @@ impl PeopleOverlay {
             weak.upgrade().map_or(glib::Propagation::Proceed, |o| o.key(key, state))
         });
         overlay.root.add_controller(keys);
+
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click.set_button(0);
+        let weak = Rc::downgrade(&overlay);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(o) = weak.upgrade() else { return };
+            if !o.is_open() {
+                return;
+            }
+            let in_card = o.card.compute_bounds(&o.root).is_some_and(|b| {
+                b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32))
+            });
+            if !in_card {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                o.close();
+            }
+        });
+        overlay.root.add_controller(click);
         overlay
     }
 
@@ -157,6 +187,15 @@ impl PeopleOverlay {
 
     pub fn is_open(&self) -> bool {
         self.mode.get() != Mode::Closed
+    }
+
+    pub fn focus(&self) {
+        self.entry.grab_focus();
+        self.entry.set_position(-1);
+    }
+
+    pub fn handle_key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        self.key(key, state)
     }
 
     pub fn close(&self) {
@@ -443,6 +482,7 @@ impl PeopleOverlay {
             gdk::Key::o | gdk::Key::Return if ctrl && mode == Mode::Cluster => {
                 self.send_cluster(ClusterAction::OpenPhotos);
             }
+            gdk::Key::Return | gdk::Key::KP_Enter if !ctrl => self.accept(),
             // Single-face quick rejection / not-a-face
             gdk::Key::x if ctrl && mode == Mode::SingleFace => self.send_face(FaceAction::Reject),
             gdk::Key::d if ctrl && mode == Mode::SingleFace => self.send_face(FaceAction::NotAFace),

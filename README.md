@@ -50,9 +50,9 @@ Three ideas carry everything:
   for subfolders), `[` / `]` step across sibling folders, and `Ctrl+Shift+O`
   (or drag-and-drop) adds images into the active view.
 - **Filter & search fast**: `/` or `Ctrl+F` filters live with boolean logic and
-  co-occurring facet autocomplete (`Tab` AND, `Shift+Tab` OR):
-  `@person #tag loc:rio d:"golden hour" faces:1 -blurry`. Click any tag, person,
-  or location chip under the preview to narrow further.
+  instant facet autocomplete (`Tab` AND, `Shift+Tab` OR):
+  `@person #tag #solo #duo loc:rio 22-26 04.26-03.27 january #evening d:"golden hour" -blurry`.
+  Click any tag, person, or location chip under the preview to narrow further.
 - **Name people & fix face mistakes**: press `p` to rapidly name unnamed face
   clusters from 4 tight face crops — closest ArcFace matches surface right in
   the header (`Tab` + `Enter` merges, empty `Enter` skips, `Ctrl+I` ignores
