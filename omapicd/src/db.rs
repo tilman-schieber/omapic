@@ -229,6 +229,7 @@ impl Db {
             "ALTER TABLE image_faces ADD COLUMN locked INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE image_faces ADD COLUMN not_a_face INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE images ADD COLUMN caption_edited INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE images ADD COLUMN colorfulness REAL",
         ];
         for sql in additions {
             let _ = self.conn.execute(sql, []);
@@ -399,7 +400,8 @@ impl Db {
             }
             tx.execute(
                 "INSERT INTO image_tags (image_id, tag_id, confidence, source) VALUES (?1, ?2, ?3, 'vlm') \
-                 ON CONFLICT(image_id, tag_id) DO UPDATE SET confidence = MAX(confidence, excluded.confidence), source = 'vlm'",
+                 ON CONFLICT(image_id, tag_id) DO UPDATE SET confidence = MAX(confidence, excluded.confidence), \
+                 source = CASE WHEN source = 'rule' THEN source ELSE 'vlm' END",
                 params![image_id, tag_id, *conf as f64],
             )
             .map_err(|e| e.to_string())?;
@@ -477,6 +479,49 @@ impl Db {
             self.conn.execute("DELETE FROM images WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
         }
         Ok(missing.len())
+    }
+
+    /// Store the pixel colorfulness measured for rule tags (`#bw`).
+    pub fn save_colorfulness(&self, image_id: i64, value: f32) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE images SET colorfulness = ?1 WHERE id = ?2", params![value as f64, image_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// `(id, path, colorfulness)` of every indexed image, for `omapicd rules apply`.
+    pub fn images_for_rules(&self) -> Result<Vec<(i64, PathBuf, Option<f32>)>, String> {
+        let mut stmt = self.conn.prepare("SELECT id, path, colorfulness FROM images ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?), r.get::<_, Option<f64>>(2)?.map(|v| v as f32)))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        Ok(rows)
+    }
+
+    /// Replace one image's rule tags (`source = 'rule'`), respecting permanent tag rejections.
+    pub fn save_rule_tags(&mut self, image_id: i64, tags: &[String]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM image_tags WHERE image_id = ?1 AND source = 'rule'", [image_id])
+            .map_err(|e| e.to_string())?;
+        let rejected = rejected_tag_ids(&tx, image_id);
+        for tag in tags {
+            let tag_id = ensure_tag(&tx, tag)?;
+            if rejected.contains(&tag_id) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO image_tags (image_id, tag_id, confidence, source) VALUES (?1, ?2, 1.0, 'rule') \
+                 ON CONFLICT(image_id, tag_id) DO UPDATE SET confidence = 1.0, source = 'rule'",
+                params![image_id, tag_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Replace the caption of `path` by hand; Stage 2 re-runs will keep it.

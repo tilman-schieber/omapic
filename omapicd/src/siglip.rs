@@ -139,7 +139,6 @@ pub const VOCABULARY: &[(&str, &str)] = &[
     ("art", "a painting, drawing, or artwork"),
     ("sculpture", "a statue or sculpture"),
     // Style & technical / utility
-    ("black and white", "a black and white monochrome photograph"),
     ("macro", "an extreme close-up macro photograph"),
     ("aerial", "an aerial drone view from above"),
     ("reflection", "a mirror-like reflection in water or glass"),

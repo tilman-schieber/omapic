@@ -4,6 +4,7 @@ mod faces;
 mod geo;
 mod models;
 mod pipeline;
+mod rules;
 mod siglip;
 mod vlm;
 
@@ -105,6 +106,11 @@ enum Cmd {
         #[command(subcommand)]
         action: PeopleCmd,
     },
+    /// Rule tags from EXIF camera, folder names and a black & white check (~/.config/omapic/tag-rules.toml)
+    Rules {
+        #[command(subcommand)]
+        action: RulesCmd,
+    },
     /// Edit AI captions by hand (edited captions survive `scan --retag-vlm`)
     Caption {
         #[command(subcommand)]
@@ -177,6 +183,23 @@ enum PeopleCmd {
     RejectFace { face_id: i64 },
     /// Permanently mark a single face detection by ID as not-a-face
     NotAFaceId { face_id: i64 },
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// Re-apply the rule file to every indexed image (after editing it)
+    Apply {
+        /// Parallel workers for the one-time colour check (default: CPU count)
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Show the facts (camera, colorfulness) and resulting rule tags for photos
+    Check {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Print the rule file location (creating the default file if missing)
+    Path,
 }
 
 #[derive(Subcommand)]
@@ -338,6 +361,37 @@ fn run(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
             }
+        }
+        Cmd::Rules { action: RulesCmd::Apply { jobs } } => {
+            let rule_set = rules::RuleSet::load_or_init()?;
+            let mut db = Db::open(&db_path)?;
+            let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+            let (n, tagged, measured) = pipeline::apply_rules(&mut db, &rule_set, jobs)?;
+            println!("rule tags applied: {tagged}/{n} images tagged ({measured} colour-checked)");
+            Ok(())
+        }
+        Cmd::Rules { action: RulesCmd::Check { paths } } => {
+            let rule_set = rules::RuleSet::load_or_init()?;
+            for path in paths {
+                let img = image::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let facts = rules::facts_for(&path, Some(rules::colorfulness(&img)));
+                println!("{}", path.display());
+                println!("  make: {:?}  model: {:?}  lens: {:?}", facts.camera.make, facts.camera.model, facts.camera.lens);
+                println!(
+                    "  colorfulness: {:.1} ({})",
+                    facts.colorfulness.unwrap_or_default(),
+                    if facts.colorfulness.unwrap_or(99.0) < rules::BW_MAX_COLORFULNESS { "black & white" } else { "colour" }
+                );
+                let tags = rule_set.tags_for(&facts);
+                let shown: Vec<String> = tags.iter().map(|t| format!("#{t}")).collect();
+                println!("  tags: {}", if shown.is_empty() { "(none)".into() } else { shown.join(" ") });
+            }
+            Ok(())
+        }
+        Cmd::Rules { action: RulesCmd::Path } => {
+            rules::RuleSet::load_or_init()?;
+            println!("{}", rules::config_path().display());
+            Ok(())
         }
         Cmd::Caption { action: CaptionCmd::Set { path, text } } => {
             let db = Db::open(&db_path)?;

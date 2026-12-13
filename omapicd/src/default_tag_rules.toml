@@ -1,0 +1,135 @@
+# omapicd tag rules: fixed tags derived from metadata, no AI involved.
+#
+# Every [[rule]] adds its `tags` to a photo when ALL of its conditions match.
+# Conditions (all optional, regexes are case-insensitive):
+#   make  = "regex"   EXIF camera maker      (e.g. "FUJIFILM", "Apple", "SONY")
+#   model = "regex"   EXIF camera model      (e.g. "X-T30", "iPhone 13 Pro")
+#   lens  = "regex"   EXIF lens model        (e.g. "XF35mm")
+#   path  = "regex"   full file path         (folder names work well: "Analog", "Flexaret")
+#   bw    = true      black & white by pixel colorfulness (false = colour photos only)
+#
+# Tags are single lowercase words. After editing, re-apply to the whole library with
+#   omapicd rules apply
+# and check what a single photo matches with
+#   omapicd rules check PATH
+# New photos get these tags automatically during `omapicd scan` / `watch`.
+
+# ── Black & white (pixel check, works for film scans and digital monochrome) ──
+[[rule]]
+tags = ["bw"]
+bw = true
+
+# ── Digital cameras ──────────────────────────────────────────────────────────
+[[rule]]
+tags = ["fujifilm", "camera"]
+make = "^FUJIFILM$"
+
+[[rule]]
+tags = ["sony", "camera"]
+make = "^SONY$"
+
+[[rule]]
+tags = ["canon", "camera"]
+make = "^Canon$"
+
+[[rule]]
+tags = ["camera"]
+make = "NIKON|OLYMPUS|Panasonic|LEICA|RICOH|PENTAX|SIGMA|Hasselblad|DJI"
+
+# ── Phones ───────────────────────────────────────────────────────────────────
+[[rule]]
+tags = ["iphone", "phone"]
+make = "^Apple$"
+model = "iPhone"
+
+[[rule]]
+tags = ["oneplus", "phone"]
+make = "^OnePlus$"
+
+[[rule]]
+tags = ["pixel", "phone"]
+make = "^Google$"
+
+[[rule]]
+tags = ["phone"]
+make = "^(LGE|samsung|Motorola|Xiaomi|HUAWEI|OPPO|HMD Global|Nokia)$"
+
+# "Retro Camera" Android app (fake vintage cameras like "The FudgeCan")
+[[rule]]
+tags = ["phone", "retrocamera"]
+make = "^Retro Camera Android$"
+
+# ── Film: lab scans and analogue folders ─────────────────────────────────────
+[[rule]]
+tags = ["analogue", "scan"]
+make = "^NORITSU KOKI$|^FUJI PHOTO FILM"   # Noritsu / Fuji Frontier lab scanners
+
+[[rule]]
+tags = ["analogue"]
+path = "/[^/]*analog[^/]*/"
+
+# Cameras
+[[rule]]
+tags = ["flexaret", "mediumformat"]
+path = "flexaret"
+
+[[rule]]
+tags = ["35mm"]
+path = "/[^/]*analog[^/]*35mm[^/]*/"
+
+[[rule]]
+tags = ["praktica"]
+path = "/[^/]*analog[^/]*praktica[^/]*/"
+
+[[rule]]
+tags = ["pionyr"]
+path = "/[^/]*analog[^/]*pionyr[^/]*/"
+
+[[rule]]
+tags = ["minolta"]
+path = "/[^/]*analog[^/]*minolta[^/]*/"
+
+# Film stocks (taken from the folder name)
+[[rule]]
+tags = ["portra400"]
+path = "/[^/]*analog[^/]*portra ?400[^/]*/"
+
+[[rule]]
+tags = ["ektar100"]
+path = "/[^/]*analog[^/]*ektar ?100[^/]*/"
+
+[[rule]]
+tags = ["hp5"]
+path = "/[^/]*analog[^/]*hp5[^/]*/"
+
+[[rule]]
+tags = ["fp4"]
+path = "/[^/]*analog[^/]*fp4[^/]*/"
+
+[[rule]]
+tags = ["trix"]
+path = "/[^/]*analog[^/]*tri-?x[^/]*/"
+
+[[rule]]
+tags = ["delta100"]
+path = "/[^/]*analog[^/]*delta ?100[^/]*/"
+
+[[rule]]
+tags = ["delta400"]
+path = "/[^/]*analog[^/]*delta ?400[^/]*/"
+
+[[rule]]
+tags = ["pan100"]
+path = "/[^/]*analog[^/]*pan ?100[^/]*/"
+
+[[rule]]
+tags = ["pan200"]
+path = "/[^/]*analog[^/]*pan ?200[^/]*/"
+
+[[rule]]
+tags = ["foma"]
+path = "/[^/]*analog[^/]*foma[^/]*/"
+
+[[rule]]
+tags = ["tmax400"]
+path = "/[^/]*analog[^/]*(t-?max ?400|400 ?t)[^/]*/"

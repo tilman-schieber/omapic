@@ -88,6 +88,14 @@ in two stages:
    local Ollama model (default `qwen3-vl:8b-instruct`) or, with `--backend claude`,
    on Claude Haiku via the Anthropic API (`$ANTHROPIC_API_KEY`, parallel requests).
 
+3. **Rule tags (no AI)**: fixed tags from EXIF camera data, folder names and a
+   pixel colour check: `#bw`, `#fujifilm`, `#iphone`, `#phone`, `#camera`,
+   `#analogue`, `#scan`, `#flexaret`, film stocks like `#portra400` or `#hp5`.
+   The rules live in an editable file, `~/.config/omapic/tag-rules.toml`
+   (created with sensible defaults on first use). New photos get them during
+   `scan`/`watch`; after editing the file run `omapicd rules apply`, and
+   `omapicd rules check PHOTO…` shows what a photo matches.
+
 ```bash
 omapicd models pull                     # SCRFD, ArcFace, SigLIP 2 ONNX
 ollama pull qwen3-vl:8b-instruct        # optional Stage 2 VLM

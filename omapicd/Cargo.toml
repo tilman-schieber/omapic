@@ -16,6 +16,8 @@ reverse_geocoder = "4"
 rusqlite = { version = "0.35", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+regex = "1"
+toml = "0.8"
 sha2 = "0.10"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

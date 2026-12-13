@@ -19,6 +19,7 @@ use crate::db::{Db, STAGE_FAST_DONE, STAGE_VLM_DONE, expand_tilde};
 use crate::faces::FacePipeline;
 use crate::geo;
 use crate::models::ModelPaths;
+use crate::rules::{self, RuleSet};
 use crate::siglip::SiglipTagger;
 use crate::vlm::{Backend, VlmClient, VlmContext};
 
@@ -160,6 +161,8 @@ struct Engines {
     faces: Option<FacePipeline>,
     siglip: Option<SiglipTagger>,
     vlm: Option<VlmClient>,
+    /// Rule tags from `~/.config/omapic/tag-rules.toml`, applied in Stage 1.
+    rules: Option<RuleSet>,
 }
 
 impl Engines {
@@ -208,7 +211,18 @@ impl Engines {
         if faces.is_none() && siglip.is_none() && vlm.is_none() {
             return Err("no AI models available; run `omapicd models pull`, pull an Ollama vision model, or use --backend claude".into());
         }
-        Ok(Engines { faces, siglip, vlm })
+        let rules = if load_stage1 {
+            match RuleSet::load_or_init() {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!("Note: rule tags disabled ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Engines { faces, siglip, vlm, rules })
     }
 
     /// Free Stage 1 ONNX Runtime sessions before Stage 2 VLM runs so RAM stays low.
@@ -239,6 +253,11 @@ impl Engines {
             .map(|d| d.as_secs() as i64);
         let _ = db.save_taken_at(image_id, geo::resolve_taken_at(path, mtime));
         db.save_stage1(image_id, &faces, &tags)?;
+        if let Some(rule_set) = &self.rules {
+            let color = rules::colorfulness(&img);
+            let _ = db.save_colorfulness(image_id, color);
+            db.save_rule_tags(image_id, &rule_set.tags_for(&rules::facts_for(path, Some(color))))?;
+        }
         Ok((faces.len(), tags.len()))
     }
 
@@ -512,6 +531,69 @@ pub fn watch(db: &mut Db, models: &ModelPaths, dirs: &[PathBuf], opts: &RunOptio
         }
     }
     Ok(())
+}
+
+/// `omapicd rules apply`: re-evaluate the tag rules for every indexed image.
+/// Reads EXIF headers; decodes pixels only for images whose colorfulness was never measured.
+pub fn apply_rules(db: &mut Db, rule_set: &RuleSet, jobs: usize) -> Result<(usize, usize, usize), String> {
+    let images: Vec<_> = db.images_for_rules()?.into_iter().filter(|(_, p, _)| p.is_file()).collect();
+    let need_pixels = rule_set.needs_colorfulness();
+    let to_measure = if need_pixels { images.iter().filter(|(_, _, c)| c.is_none()).count() } else { 0 };
+    println!(
+        "Applying {} rule(s) from {} to {} images ({to_measure} need a one-time colour check)…",
+        rule_set.len(),
+        rule_set.source,
+        images.len()
+    );
+    let t0 = Instant::now();
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, Option<f32>, Vec<String>)>();
+    let (mut done, mut tagged, mut measured) = (0usize, 0usize, 0usize);
+    let mut result = Ok(());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.max(1).min(images.len().max(1)) {
+            let tx = tx.clone();
+            let (next, images) = (&next, &images);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, path, stored)) = images.get(i) else { break };
+                    let fresh = match (need_pixels, stored) {
+                        (true, None) => load_upright(path).ok().map(|img| rules::colorfulness(&img)),
+                        _ => None,
+                    };
+                    let tags = rule_set.tags_for(&rules::facts_for(path, fresh.or(*stored)));
+                    if tx.send((i, fresh, tags)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, fresh, tags) in rx {
+            let id = images[i].0;
+            done += 1;
+            if let Some(c) = fresh {
+                measured += 1;
+                if let Err(e) = db.save_colorfulness(id, c) {
+                    result = Err(e);
+                }
+            }
+            if !tags.is_empty() {
+                tagged += 1;
+            }
+            if let Err(e) = db.save_rule_tags(id, &tags) {
+                result = Err(e);
+            }
+            if done % 200 == 0 || done == images.len() {
+                let rate = done as f32 / t0.elapsed().as_secs_f32().max(0.01);
+                eprint!("\r  [{done}/{}] {rate:.0} imgs/s   ", images.len());
+            }
+        }
+    });
+    eprintln!();
+    result?;
+    Ok((done, tagged, measured))
 }
 
 /// Fast EXIF-only pass to populate `lat`, `lon`, and reverse-geocoded `location`

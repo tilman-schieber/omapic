@@ -183,6 +183,90 @@ fn parse_tiff_taken_at(tiff: &[u8]) -> Option<i64> {
     dt0
 }
 
+/// Camera identity from EXIF (empty strings when absent).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CameraInfo {
+    pub make: String,
+    pub model: String,
+    pub lens: String,
+}
+
+/// Read EXIF `Make` (0x010F), `Model` (0x0110) and `LensModel` (0xA434) from the file header.
+pub fn read_camera(path: &Path) -> CameraInfo {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut head = Vec::new();
+    let Ok(file) = File::open(path) else { return CameraInfo::default() };
+    if file.take(128 * 1024).read_to_end(&mut head).is_err() {
+        return CameraInfo::default();
+    }
+    let tiff = match ext.as_str() {
+        "jpg" | "jpeg" => find_jpeg_exif(&head),
+        "webp" => find_webp_exif(&head),
+        "tif" | "tiff" => Some(head.as_slice()),
+        _ => None,
+    };
+    tiff.map(parse_tiff_camera).unwrap_or_default()
+}
+
+fn parse_tiff_camera(tiff: &[u8]) -> CameraInfo {
+    let le = match tiff.get(..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return CameraInfo::default(),
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    // ASCII value of an IFD entry: inline when it fits in 4 bytes, else at the stored offset.
+    let ascii_at = |entry: usize| -> Option<String> {
+        if u16_at(entry + 2)? != 2 {
+            return None;
+        }
+        let cnt = u32_at(entry + 4)? as usize;
+        if cnt == 0 || cnt > 256 {
+            return None;
+        }
+        let slice = if cnt <= 4 { tiff.get(entry + 8..entry + 8 + cnt)? } else { tiff.get(u32_at(entry + 8)? as usize..)?.get(..cnt)? };
+        let s = String::from_utf8_lossy(slice);
+        Some(s.trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string())
+    };
+    let mut info = CameraInfo::default();
+    let mut exif_ifd = None;
+    let Some(ifd0) = u32_at(4).map(|o| o as usize) else { return info };
+    let count0 = u16_at(ifd0).unwrap_or(0) as usize;
+    for n in 0..count0 {
+        let entry = ifd0 + 2 + n * 12;
+        match u16_at(entry) {
+            Some(0x010F) => info.make = ascii_at(entry).unwrap_or_default(),
+            Some(0x0110) => info.model = ascii_at(entry).unwrap_or_default(),
+            Some(0x8769) => exif_ifd = u32_at(entry + 8).map(|o| o as usize),
+            None => break,
+            _ => {}
+        }
+    }
+    if let Some(exif) = exif_ifd {
+        let count = u16_at(exif).unwrap_or(0) as usize;
+        for n in 0..count {
+            let entry = exif + 2 + n * 12;
+            match u16_at(entry) {
+                Some(0xA434) => info.lens = ascii_at(entry).unwrap_or_default(),
+                None => break,
+                _ => {}
+            }
+        }
+    }
+    info
+}
+
 fn parse_exif_datetime(s: &str) -> Option<i64> {
     let s = s.trim_matches('\0').trim();
     if s.len() < 19 {
@@ -543,6 +627,35 @@ fn country_name(code: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_camera_make_model_lens() {
+        // Little-endian TIFF: IFD0 {Make (inline "Abc"), Model (offset), ExifIFD} -> Exif {LensModel (offset)}
+        let mut t = Vec::new();
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        let entry = |t: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: [u8; 4]| {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&cnt.to_le_bytes());
+            t.extend_from_slice(&val);
+        };
+        // IFD0 at 8: 3 entries -> 2 + 36 + 4 = 42 bytes, ends at 50
+        t.extend_from_slice(&3u16.to_le_bytes());
+        entry(&mut t, 0x010F, 2, 4, *b"Abc\0");
+        entry(&mut t, 0x0110, 2, 7, 68u32.to_le_bytes()); // "X-T30\0" at 68
+        entry(&mut t, 0x8769, 4, 1, 50u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        // Exif IFD at 50: 1 entry -> ends at 68
+        t.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut t, 0xA434, 2, 8, 75u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(b"X-T30\0\0"); // 68..75
+        t.extend_from_slice(b"XF35mm\0\0");
+        let info = parse_tiff_camera(&t);
+        assert_eq!(info, CameraInfo { make: "Abc".into(), model: "X-T30".into(), lens: "XF35mm".into() });
+    }
 
     #[test]
     fn describes_capture_time_for_prompt() {
