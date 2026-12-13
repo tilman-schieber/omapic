@@ -24,7 +24,7 @@ omapic -r DIR                # recursive (skips hidden & symlinked dirs, capped 
 - `-r, --recursive`: include subfolders when opening directories.
 - `--db PATH` / `--db=PATH`: override SQLite metadata index (precedence: `--db` → `$OMAPIC_DB` → `$XDG_DATA_HOME/omapic/index.db` → `~/.local/share/omapic/index.db`).
 - `--print` / `--print0`: on quit, print currently shown image paths (newline- or NUL-separated, in display order) and skip the unsaved-session quit confirmation.
-- `OMAPIC_SCRIPT` *(debug builds only)*: space-separated UI smoke-test steps run 400 ms apart (`j`, `alt+1`, `shift+Right`, `colon`, `text:foo_bar`, `type:foo`, `drop:/path`, `snap:/tmp/out.png`). `OMAPIC_SCRIPT_START` sets initial delay in ms (default `2500`).
+- `OMAPIC_SCRIPT` *(debug builds only)*: space-separated UI smoke-test steps run 400 ms apart (`Right`, `alt+1`, `shift+Right`, `ctrl+k`, `text:foo_bar`, `type:foo`, `drop:/path`, `snap:/tmp/out.png`). `OMAPIC_SCRIPT_START` sets initial delay in ms (default `2500`).
 
 ### Launching `omapic` for the user
 To visually show a set of files to the user, spawn `omapic <file1> <file2> ...` detached/in background (do not block on it).
@@ -76,7 +76,7 @@ omapicd people ignore <PERSON> [--undo]      # hide stranger/background cluster 
 omapicd people prune [--min-photos 3]        # remove unnamed person_NN clusters below threshold
 omapicd people recluster [--full]            # re-match faces; --full rebuilds all unlocked unnamed clusters
 
-# Path-based batch fixes (used by omapic's `:` palette):
+# Path-based batch fixes (used by omapic's `Ctrl+K` palette):
 omapicd people reject <PERSON> <PATH>...     # permanently reject <PERSON> on these files
 omapicd people reassign [--from <OLD>] <TO> <PATH>...
                                              # lock face to <TO> (and permanently reject <OLD>)
@@ -118,7 +118,7 @@ Names are normalized to lowercase with leading `@`/`#` stripped; use underscores
 | `src/fsops.rs` | Only module in `omapic` that modifies user files (plan → check → execute; lossless JPEG EXIF rotation) |
 | `src/cli.rs` | CLI resolution, natural sort, directory listing & counts |
 | `src/ui/` | GTK4 window (`mod.rs`), grid (`grid.rs`), preview & 2-up compare (`preview.rs`), floating palette (`palette.rs`), commands (`commands.rs`), face-crop naming overlay (`people.rs`) |
-| `docs/index.html` | Minimal offline workflow manual (opened via `:` → *Open full manual (browser)*) |
+| `docs/index.html` | Minimal offline workflow manual (opened via `Ctrl+K` → *Open full manual (browser)*) |
 | `omapicd/src/` | `pipeline.rs`, `faces.rs`, `cluster.rs`, `siglip.rs`, `vlm.rs`, `geo.rs`, `db.rs`, `models.rs` |
 
 ### Key Invariants
@@ -139,7 +139,7 @@ cargo build --release -p omapicd --offline
 install -m 755 target/release/omapic ~/.cargo/bin/omapic
 install -m 755 target/release/omapicd ~/.cargo/bin/omapicd
 
-# Install offline manual (resolved by `:` → Open full manual):
+# Install offline manual (resolved by `Ctrl+K` → Open full manual):
 install -Dm644 docs/index.html docs/screenshot.png -t ~/.local/share/omapic/docs/
 ```
 

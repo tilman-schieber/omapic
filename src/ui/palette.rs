@@ -350,7 +350,7 @@ impl Palette {
             Mode::Pick { immediate: true } => "↑↓ pick preset · or type px · enter accept · esc cancel",
             Mode::Pick { immediate: false } => "↑↓ pick a line to edit · enter run · esc cancel",
             Mode::Filter => "↑↓ facets · tab AND · shift+tab OR · enter apply · esc cancel",
-            Mode::Help => "any key to close · : → Open full manual (browser)",
+            Mode::Help => "any key to close · Ctrl+K → Open full manual (browser)",
             _ => "",
         });
         self.hint.set_visible(!self.hint.label().is_empty());

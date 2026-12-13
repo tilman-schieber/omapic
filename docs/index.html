@@ -246,18 +246,19 @@
         <span class="arrow">›</span>
         <strong>Inspect a view</strong> <kbd>Alt+1</kbd>
         <span class="arrow">›</span>
-        <strong>Act</strong> <kbd>:</kbd>
+        <strong>Act</strong> <kbd>Ctrl+K</kbd>
       </div>
       <p>
         Reading the bottom status bar left-to-right always tells you exactly where you are:
         <code>Source › View › Filter</code> (for example <code>library › all 44090 › filter: @alice loc:rio · 142</code>,
         <code>cluster: @person_42 › 9:4</code>, or <code>~/Pictures/2026-04 › 1:18</code>).
-        Click the leftmost source pill anytime to switch folders (<kbd>Ctrl+O</kbd>), edit a library search, or return to <kbd>p</kbd>.
+        Click the leftmost source pill anytime to switch folders (<kbd>Ctrl+O</kbd>), edit a library search, or return to <kbd>p</kbd>;
+        click the sort readout to cycle sort (right-click to reverse).
       </p>
       <ol>
         <li><strong>Library-first, folders one key away:</strong> launching <code>omapic</code> with no folder opens your full indexed <strong>library</strong> newest-first (built for 30k–50k+ photos). Press <kbd>Ctrl+O</kbd> to open a specific folder (recent folders sit under <code>../</code>; <kbd>Shift+Enter</kbd> includes subfolders), <kbd>[</kbd>/<kbd>]</kbd> to step across sibling folders, and <kbd>Ctrl+L</kbd> anytime to return to <code>library</code>.</li>
-        <li><strong>Sort quickly into bins:</strong> press <kbd>1</kbd>–<kbd>9</kbd> (or <kbd>0</kbd>) for exclusive workspaces, or <kbd>m</kbd> for an independent mark. Toggle auto-advance with <kbd>a</kbd> so every bin/mark jumps to the next image; select a range with <kbd>v</kbd> (or <kbd>Ctrl+A</kbd>).</li>
-        <li><strong>Isolate &amp; act:</strong> <kbd>Alt+1</kbd>…<kbd>Alt+0</kbd> shows one bin, <kbd>Alt+M</kbd> marked photos, <kbd>Alt+U</kbd> undecided ones, <kbd>Esc</kbd> everything again. Commands (<kbd>:</kbd> or <kbd>!</kbd>) act on <em>exactly</em> what is currently shown, in display order, after one <kbd>y</kbd> confirmation.</li>
+        <li><strong>Sort quickly into bins:</strong> press <kbd>1</kbd>–<kbd>9</kbd> (or <kbd>0</kbd>) for exclusive workspaces, or <kbd>m</kbd> for an independent mark. Select ranges with <kbd>Shift+Arrows</kbd> (or <kbd>Ctrl+A</kbd>); undo/redo with <kbd>Ctrl+Z</kbd>/<kbd>Ctrl+Shift+Z</kbd>. Toggle auto-advance from <kbd>Ctrl+K</kbd> if you want each bin press to jump to the next image.</li>
+        <li><strong>Isolate &amp; act:</strong> <kbd>Alt+1</kbd>…<kbd>Alt+0</kbd> shows one bin, <kbd>Alt+M</kbd> marked photos, <kbd>Alt+U</kbd> undecided ones, <kbd>Esc</kbd> backs out step-by-step. Commands (<kbd>Ctrl+K</kbd>) act on <em>exactly</em> what is currently shown, in display order, after one <kbd>y</kbd> confirmation.</li>
       </ol>
       <figure>
         <img src="screenshot.png" alt="omapic thumbnail grid, preview, and status bar">
@@ -270,40 +271,40 @@
 
       <h3>Cull a fresh shoot or SD card</h3>
       <ol>
-        <li>Run <code>omapic ~/Pictures/shoot</code> (or <kbd>Ctrl+O</kbd> inside <code>omapic</code>), press <kbd>a</kbd> for auto-advance.</li>
-        <li>Tap <kbd>1</kbd> for keepers, <kbd>9</kbd> for rejects, <kbd>→</kbd> to leave undecided; <kbd>u</kbd> undoes any slip.</li>
-        <li>Press <kbd>Alt+U</kbd> to review anything still undecided, then <kbd>Alt+9</kbd> → <kbd>:</kbd> <em>Move workspace to trash…</em> (recoverable desktop trash).</li>
+        <li>Run <code>omapic ~/Pictures/shoot</code> (or <kbd>Ctrl+O</kbd> inside <code>omapic</code>); optionally turn on auto-advance via <kbd>Ctrl+K</kbd> → <em>Toggle auto-advance</em>.</li>
+        <li>Tap <kbd>1</kbd> for keepers, <kbd>9</kbd> for rejects, <kbd>→</kbd> to leave undecided; <kbd>Ctrl+Z</kbd> undoes any slip.</li>
+        <li>Press <kbd>Alt+U</kbd> to review anything still undecided, then <kbd>Alt+9</kbd> → <kbd>Ctrl+K</kbd> → <em>Move workspace to trash…</em> (recoverable desktop trash).</li>
       </ol>
 
       <h3>Pick the sharpest shot out of a burst</h3>
       <ol>
         <li>Land on candidate A and press <kbd>c</kbd> to pin it on the left (full 50/50 split).</li>
-        <li>Step through the other bursts on the right with <kbd>←</kbd>/<kbd>→</kbd>; press <kbd>C</kbd> whenever B beats A to re-pin it.</li>
+        <li>Step through the other bursts on the right with <kbd>←</kbd>/<kbd>→</kbd>; press <kbd>Shift+C</kbd> whenever B beats A to re-pin it.</li>
         <li>Press <kbd>z</kbd> for synchronized 1:1 pixels on both panes — drag or use <kbd>Shift+Arrows</kbd> to inspect eyes/sharpness side-by-side.</li>
         <li>Bin the winner (<kbd>1</kbd>) and press <kbd>c</kbd> or <kbd>Esc</kbd> to exit compare mode.</li>
       </ol>
 
       <h3>Build a curated album or contact sheet across years</h3>
       <ol>
-        <li>Start in <code>library</code> (<kbd>Ctrl+L</kbd>) and filter with <kbd>/</kbd> (e.g. <code>@alice loc:spain</code>). Bin your favorites into <kbd>1</kbd> — bins persist while you clear or change filters to gather more shots.</li>
+        <li>Start in <code>library</code> (<kbd>Ctrl+L</kbd>) and filter with <kbd>/</kbd> or <kbd>Ctrl+F</kbd> (e.g. <code>@alice loc:spain</code>). Bin your favorites into <kbd>1</kbd> — bins persist while you clear or change filters to gather more shots.</li>
         <li>Press <kbd>Esc</kbd> (clears filter) then <kbd>Alt+1</kbd> to see only your collected keepers.</li>
-        <li>Arrange the exact sequence with <kbd>H</kbd>/<kbd>L</kbd> or drag-and-drop (turns on <code>manual</code> order).</li>
-        <li>Hit <kbd>:</kbd> → <em>Copy workspace to folder…</em> (accept numeric prefixes <code>001_…</code> to preserve order) or <em>Create contact sheet…</em>.</li>
+        <li>Arrange the exact sequence with <kbd>Alt+←</kbd>/<kbd>Alt+→</kbd> or drag-and-drop (turns on <code>manual</code> order).</li>
+        <li>Hit <kbd>Ctrl+E</kbd> to export resized JPEGs, or <kbd>Ctrl+K</kbd> → <em>Copy workspace to folder…</em> (accept numeric prefixes <code>001_…</code> to preserve order) or <em>Create contact sheet…</em>.</li>
       </ol>
 
       <h3>Fix sideways photos, share &amp; batch-export</h3>
       <ul>
-        <li><strong>Lossless JPEG rotation:</strong> tap <kbd>r</kbd> / <kbd>R</kbd> while browsing, then <kbd>:</kbd> → <em>Save rotations to files…</em> (updates only the 2-byte EXIF orientation — zero re-encoding).</li>
-        <li><strong>Quick clipboard share:</strong> press <kbd>Ctrl+C</kbd> to copy a web-sized <code>1600px</code> image (~250 KB, with rotations applied) instead of a 30 MB original. Need another size (<code>1200</code>, <code>2048</code>, <code>full</code>, or custom px)? Run <kbd>:</kbd> → <em>Copy image to clipboard (choose size)…</em>.</li>
-        <li><strong>Export resized JPEGs:</strong> view your bin (<kbd>Alt+1</kbd>), run <kbd>:</kbd> → <em>Export workspace as resized JPEGs…</em>, pick a folder and max edge (<code>1200</code> / <code>1600</code> / <code>2048</code> / <code>full</code>), and confirm with <kbd>y</kbd> — fast native JPEG export, preserving manual order prefixes if set and never overwriting existing files.</li>
+        <li><strong>Lossless JPEG rotation:</strong> tap <kbd>r</kbd> / <kbd>Shift+R</kbd> while browsing, then <kbd>Ctrl+K</kbd> → <em>Save rotations to files…</em> (updates only the 2-byte EXIF orientation — zero re-encoding).</li>
+        <li><strong>Quick clipboard share:</strong> press <kbd>Ctrl+C</kbd> to copy a web-sized <code>1600px</code> image (~250 KB, with rotations applied) instead of a 30 MB original, or <kbd>Ctrl+Shift+C</kbd> to copy file path(s). Need another image size (<code>1200</code>, <code>2048</code>, <code>full</code>, or custom px)? Run <kbd>Ctrl+K</kbd> → <em>Copy image to clipboard (choose size)…</em>.</li>
+        <li><strong>Export resized JPEGs:</strong> view your bin (<kbd>Alt+1</kbd>), press <kbd>Ctrl+E</kbd>, pick a folder and max edge (<code>1200</code> / <code>1600</code> / <code>2048</code> / <code>full</code>), and confirm with <kbd>y</kbd> — fast native JPEG export, preserving manual order prefixes if set and never overwriting existing files.</li>
       </ul>
     </section>
 
     <section id="search">
       <h2>3. Finding Photos Fast</h2>
       <p>
-        Press <kbd>/</kbd> (or <kbd>Ctrl+F</kbd>) to filter the current view live, or <kbd>Ctrl+Shift+F</kbd> to search
-        your entire indexed SQLite library and open the matches as a new session.
+        Press <kbd>/</kbd> or <kbd>Ctrl+F</kbd> to filter the current view live (in <code>library</code>, this searches your entire collection instantly),
+        or use <kbd>Ctrl+K</kbd> → <em>Search indexed library…</em> when inside a folder.
         While typing, <kbd>Tab</kbd> appends the highlighted suggestion with <strong>AND</strong>, and <kbd>Shift+Tab</kbd> appends with <strong>OR</strong>.
       </p>
       <table class="recipes">
@@ -320,7 +321,7 @@
         </tbody>
       </table>
       <div class="note">
-        <strong>Two zero-typing shortcuts:</strong> press <kbd>t</kbd> to start a filter seeded with the selected photo's own people, tags, and location — or simply <strong>click any <code>loc:</code>, <code>@person</code>, or <code>#tag</code> chip</strong> underneath the preview to narrow your view.
+        <strong>Zero-typing shortcut:</strong> simply <strong>click any <code>loc:</code>, <code>@person</code>, or <code>#tag</code> chip</strong> underneath the preview to narrow your view (or run <kbd>Ctrl+K</kbd> → <em>Filter from selected photo's tags</em>).
       </div>
     </section>
 
@@ -341,20 +342,20 @@
       <ol>
         <li>In <kbd>p</kbd>, press <kbd>Ctrl+O</kbd> on the cluster. It opens in a dedicated <code>cluster: @person_XX</code> session with face boxes (<kbd>b</kbd>) on and that cluster highlighted in bright green.</li>
         <li><strong>For a few mistakes:</strong> click each wrong green face box on the preview → <kbd>Ctrl+X</kbd> to reject permanently, type the right name + <kbd>Enter</kbd> to reassign &amp; lock, or <kbd>Ctrl+D</kbd> to mark a statue/poster as <em>not a face</em>.</li>
-        <li><strong>For a batch of mistakes:</strong> bin every wrong photo with <kbd>9</kbd>, switch to <kbd>Alt+9</kbd>, and run <kbd>:</kbd> → <em>Reject person from workspace…</em> (it auto-fills <code>person_XX</code>).</li>
-        <li><strong>Merge the clean remainder:</strong> run <kbd>:</kbd> → <em>Rename / merge person…</em> → <code>alice</code> (or hit <kbd>p</kbd> and merge there).</li>
+        <li><strong>For a batch of mistakes:</strong> bin every wrong photo with <kbd>9</kbd>, switch to <kbd>Alt+9</kbd>, and run <kbd>Ctrl+K</kbd> → <em>Reject person from workspace…</em> (it auto-fills <code>person_XX</code>).</li>
+        <li><strong>Merge the clean remainder:</strong> run <kbd>Ctrl+K</kbd> → <em>Rename / merge person…</em> → <code>alice</code> (or hit <kbd>p</kbd> and merge there).</li>
       </ol>
       <h3>Fixing any single photo on the fly (<kbd>b</kbd>)</h3>
       <p>
         Press <kbd>b</kbd> on any photo to toggle face bounding boxes and <strong>click any box</strong> to assign, reject, or mark as not-a-face.
-        For bulk AI tag cleanup, bin the affected photos and run <kbd>:</kbd> → <em>Reject AI tag from workspace…</em>.
+        For bulk AI tag cleanup, bin the affected photos and run <kbd>Ctrl+K</kbd> → <em>Reject AI tag from workspace…</em>.
       </p>
     </section>
 
     <section id="shell">
       <h2>5. Custom Shell Commands &amp; Pipelines</h2>
       <ul>
-        <li>Press <kbd>!</kbd> to run any shell command on the images currently shown (with history and editable suggestions). Use <code>{}</code> to run once per file, <code>{+}</code> for all files at once, <code>{.}</code> for path without extension, and <code>{/}</code> for basename. Newly created files join the session automatically.</li>
+        <li>Run <kbd>Ctrl+K</kbd> → <em>Run shell command on workspace…</em> to execute any shell command on the images currently shown (with history and editable suggestions). Use <code>{}</code> to run once per file, <code>{+}</code> for all files at once, <code>{.}</code> for path without extension, and <code>{/}</code> for basename. Newly created files join the session automatically.</li>
         <li>Use <code>omapic</code> inside Unix pipelines with <code>--print</code> / <code>--print0</code>:
 <pre><code>omapic --print0 ~/Pictures/2026/ | xargs -0 cp -t ~/Selected/</code></pre>
         </li>
@@ -392,51 +393,44 @@ omapicd people prune --min-photos 3</code></pre>
       <h2>Key Card</h2>
       <div class="keygrid">
         <div class="card">
-          <h3>Browse &amp; Compare</h3>
+          <h3>Navigate &amp; Look</h3>
           <dl>
-            <dt><kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> / arrows</dt><dd>Move grid selection</dd>
-            <dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Enlarge preview</dd>
-            <dt><kbd>c</kbd> / <kbd>C</kbd></dt><dd>2-up compare / re-pin A</dd>
+            <dt><kbd>←</kbd><kbd>↓</kbd><kbd>↑</kbd><kbd>→</kbd> · <kbd>Home</kbd>/<kbd>End</kbd></dt><dd>Move grid selection (<kbd>PgUp</kbd>/<kbd>PgDn</kbd> jump)</dd>
+            <dt><kbd>Shift+Arrows</kbd> / <kbd>Ctrl+A</kbd></dt><dd>Range select / select all</dd>
+            <dt><kbd>Space</kbd> / <kbd>Enter</kbd></dt><dd>Enlarge preview</dd>
+            <dt><kbd>c</kbd> / <kbd>Shift+C</kbd></dt><dd>2-up compare / re-pin A</dd>
             <dt><kbd>z</kbd></dt><dd>1:1 actual pixels (drag / <kbd>Shift+Arrows</kbd> pan)</dd>
+            <dt><kbd>i</kbd> · <kbd>b</kbd> · <kbd>+</kbd>/<kbd>-</kbd></dt><dd>EXIF info · face boxes · thumb size</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h3>Cull &amp; Organize</h3>
+          <dl>
+            <dt><kbd>1</kbd>…<kbd>9</kbd>, <kbd>0</kbd> · <kbd>m</kbd></dt><dd>Toggle bin · toggle independent mark</dd>
+            <dt><kbd>Alt+1..0</kbd> / <kbd>Alt+M</kbd> / <kbd>Alt+U</kbd></dt><dd>Show bin / marked / unbinned</dd>
+            <dt><kbd>Alt+←</kbd> / <kbd>Alt+→</kbd> / drag</dt><dd>Manual reorder</dd>
+            <dt><kbd>r</kbd> / <kbd>Shift+R</kbd></dt><dd>Rotate right / left (save via <kbd>Ctrl+K</kbd>)</dd>
+            <dt><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Shift+Z</kbd></dt><dd>Undo / redo</dd>
+            <dt><kbd>Esc</kbd></dt><dd>Back out (range → zoom → filter → all)</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h3>Sources &amp; Filter</h3>
+          <dl>
             <dt><kbd>Ctrl+L</kbd> / <kbd>Ctrl+O</kbd></dt><dd>Entire indexed library / open folder</dd>
             <dt><kbd>Ctrl+Shift+O</kbd></dt><dd>Add folder to current view</dd>
             <dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Previous / next sibling folder</dd>
-            <dt><kbd>+</kbd> <kbd>-</kbd> / <kbd>f</kbd> / <kbd>i</kbd></dt><dd>Thumb size / filenames / EXIF info</dd>
+            <dt><kbd>/</kbd> / <kbd>Ctrl+F</kbd></dt><dd>Live boolean filter (<kbd>Tab</kbd> AND, <kbd>Shift+Tab</kbd> OR)</dd>
           </dl>
         </div>
         <div class="card">
-          <h3>Organize &amp; Act</h3>
+          <h3>People, Share &amp; Commands</h3>
           <dl>
-            <dt><kbd>1</kbd>…<kbd>9</kbd>, <kbd>0</kbd></dt><dd>Toggle bin (workspace)</dd>
-            <dt><kbd>m</kbd></dt><dd>Toggle independent mark</dd>
-            <dt><kbd>v</kbd> / <kbd>Ctrl+A</kbd></dt><dd>Range select / select all</dd>
-            <dt><kbd>a</kbd></dt><dd>Auto-advance on bin/mark</dd>
-            <dt><kbd>Alt+1..0</kbd> / <kbd>Alt+M</kbd> / <kbd>Alt+U</kbd></dt><dd>Show bin / marked / unbinned</dd>
-            <dt><kbd>s</kbd> / <kbd>H</kbd> <kbd>L</kbd></dt><dd>Manual order / reorder</dd>
-            <dt><kbd>o</kbd> / <kbd>O</kbd></dt><dd>Cycle sort / reverse sort</dd>
-            <dt><kbd>r</kbd> / <kbd>R</kbd> · <kbd>u</kbd> / <kbd>U</kbd></dt><dd>Rotate · undo / redo</dd>
-            <dt><kbd>y</kbd> / <kbd>Y</kbd> · <kbd>Ctrl+C</kbd></dt><dd>Copy path(s) · copy 1600px image (<kbd>:</kbd> for sizes/export)</dd>
-            <dt><kbd>:</kbd> / <kbd>!</kbd></dt><dd>Commands / shell command</dd>
-          </dl>
-        </div>
-        <div class="card">
-          <h3>Filter &amp; Search</h3>
-          <dl>
-            <dt><kbd>/</kbd> / <kbd>Ctrl+F</kbd></dt><dd>Live boolean filter</dd>
-            <dt><kbd>t</kbd></dt><dd>Filter from selected photo's tags</dd>
-            <dt><kbd>Ctrl+Shift+F</kbd></dt><dd>Search entire SQLite library</dd>
-            <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Complete facet as AND / OR</dd>
-            <dt><kbd>Esc</kbd></dt><dd>Back out (zoom → compare → filter → all)</dd>
-          </dl>
-        </div>
-        <div class="card">
-          <h3>People &amp; AI</h3>
-          <dl>
-            <dt><kbd>p</kbd></dt><dd>Name face clusters (4 crops each)</dd>
-            <dt><kbd>b</kbd></dt><dd>Toggle face boxes (click box to edit)</dd>
-            <dt><kbd>Ctrl+I</kbd> <em>(in p)</em></dt><dd>Ignore cluster permanently</dd>
-            <dt><kbd>Ctrl+O</kbd> <em>(in p)</em></dt><dd>Open cluster's photos highlighted</dd>
-            <dt><kbd>?</kbd> / <kbd>q</kbd></dt><dd>Quick key sheet / quit</dd>
+            <dt><kbd>p</kbd> · <kbd>b</kbd></dt><dd>Name face clusters · face boxes (click to edit)</dd>
+            <dt><kbd>Ctrl+C</kbd> / <kbd>Ctrl+Shift+C</kbd></dt><dd>Copy 1600px image / copy file path(s)</dd>
+            <dt><kbd>Ctrl+E</kbd></dt><dd>Export workspace as resized JPEGs</dd>
+            <dt><kbd>Ctrl+K</kbd></dt><dd>Command palette (sort, shell, trash, manual…)</dd>
+            <dt><kbd>F1</kbd> / <kbd>?</kbd> · <kbd>Ctrl+Q</kbd> / <kbd>q</kbd></dt><dd>Key sheet · quit</dd>
           </dl>
         </div>
       </div>

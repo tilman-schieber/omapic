@@ -37,41 +37,40 @@ pub(super) const CLIPBOARD_MAX_EDGE: i32 = 1600;
 pub(super) const EXPORT_JPEG_QUALITY: i32 = 88;
 
 const HELP_LEFT: &str = "\
-<span alpha=\"60%\">MOVE &amp; VIEW</span>
-<b>←↓↑→</b>  <b>h j k l</b>   move grid · <b>g</b>/<b>G</b> ends · <b>n</b>/<b>N</b> binned
-<b>enter</b>  <b>space</b>    enlarge preview
-<b>c</b>  <b>C</b>            2-up compare (<b>C</b> re-pins A)
-<b>z</b>               100% zoom · drag or <b>H J K L</b> pan
-<b>r</b>  <b>R</b>            rotate right / left (save via <b>:</b>)
-<b>i</b>  <b>f</b>  <b>+</b>/<b>-</b>       metadata · names · thumb size
+<span alpha=\"60%\">NAVIGATE &amp; LOOK</span>
+<b>←↓↑→</b>            move · <b>Home</b>/<b>End</b> · <b>PgUp</b>/<b>PgDn</b>
+<b>Shift+←↓↑→</b>      select range · <b>Ctrl+A</b> select all
+<b>Space</b> / <b>Enter</b>   enlarge preview
+<b>c</b> / <b>Shift+C</b>     2-up compare (<b>Shift+C</b> re-pin A)
+<b>z</b>               1:1 zoom (drag or <b>Shift+←↓↑→</b> pan)
+<b>i</b>  <b>b</b>  <b>+</b>/<b>-</b>       EXIF info · face boxes · thumb size
 
-<span alpha=\"60%\">ORGANIZE &amp; ACT</span>
-<b>1</b>…<b>9</b> <b>0</b>  <b>m</b>        bin / mark (<b>v</b> range · <b>a</b> advance)
-<b>alt+1</b>…<b>0</b>         show bin · <b>alt+m</b> marked · <b>alt+u</b> todo
-<b>alt+a</b>  <b>esc</b>      show all images
-<b>H</b> <b>L</b> / drag      manual order · <b>s</b> toggle · <b>o</b>/<b>O</b> sort
-<b>u</b>  <b>U</b>            undo / redo
-<b>:</b>  <b>!</b>  <b>y</b>/<b>Y</b>       commands · shell · copy path(s)
-<b>ctrl+c</b>          copy image (1600px; <b>:</b> for sizes/export)";
+<span alpha=\"60%\">CULL &amp; ORGANIZE</span>
+<b>1</b>…<b>9</b>, <b>0</b>          toggle bin · <b>m</b> mark
+<b>Alt+1</b>…<b>0</b>         show bin · <b>Alt+M</b> marked · <b>Alt+U</b> todo
+<b>Esc</b>             back out (range → zoom → filter → all)
+<b>Alt+←</b>/<b>→</b> / drag  manual reorder
+<b>r</b> / <b>Shift+R</b>     rotate right / left (save via <b>Ctrl+K</b>)
+<b>Ctrl+Z</b>          undo · <b>Ctrl+Shift+Z</b> redo";
 
 const HELP_RIGHT: &str = "\
 <span alpha=\"60%\">SOURCES &amp; FILTER</span>
-<b>ctrl+l</b>         open entire indexed library
-<b>ctrl+o</b>         open folder (remembers recent)
-<b>ctrl+shift+o</b>   add folder to current view
-<b>[</b>  <b>]</b>           previous / next sibling folder
-<b>/</b>  <b>ctrl+f</b>      live filter (@person #tag loc: d:)
-<b>t</b>              filter from selected photo's tags
-<b>ctrl+shift+f</b>   search library into new session
+<b>Ctrl+L</b>          open entire indexed library
+<b>Ctrl+O</b>          open folder (<b>Ctrl+Shift+O</b> add)
+<b>[</b>  <b>]</b>            previous / next sibling folder
+<b>/</b>  <b>Ctrl+F</b>       live filter (@person #tag loc: d:)
 
-<span alpha=\"60%\">PEOPLE &amp; AI</span>
-<b>p</b>              name face clusters (4-crop triage)
-<b>b</b>              face boxes (click any box to edit)
-<b>:</b>              reject / rename / merge via palette
+<span alpha=\"60%\">PEOPLE, CLIPBOARD &amp; COMMANDS</span>
+<b>p</b>               name face clusters (4-crop triage)
+<b>b</b>               face boxes (click any box to edit)
+<b>Ctrl+C</b>          copy 1600px image (~250 KB)
+<b>Ctrl+Shift+C</b>    copy selected file path(s)
+<b>Ctrl+E</b>          export workspace as resized JPEGs
+<b>Ctrl+K</b>          command palette (sort, shell, trash…)
 
-<span alpha=\"60%\">MANUAL</span>
-<b>:</b> manual       open full workflow guide in browser
-<b>?</b>  <b>q</b>           this sheet · quit";
+<span alpha=\"60%\">APP</span>
+<b>Ctrl+K</b> manual   open full workflow guide in browser
+<b>F1</b> / <b>?</b>  <b>Ctrl+Q</b>  this sheet · quit (or <b>q</b>)";
 
 /// What set of images the current session represents, shown first in the status breadcrumb.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,6 +467,25 @@ impl App {
         });
         self.source_label.add_controller(source_click);
         self.source_label.set_cursor_from_name(Some("pointer"));
+
+        // Clicking the status sort readout cycles sort (left-click) or reverses it (right-click).
+        let info_click = gtk::GestureClick::new();
+        info_click.set_button(0);
+        let weak = Rc::downgrade(self);
+        info_click.connect_released(move |gesture, _, _, _| {
+            let Some(app) = weak.upgrade() else { return };
+            if app.palette.is_open() || app.people.is_open() {
+                return;
+            }
+            if gesture.current_button() == gdk::BUTTON_SECONDARY {
+                app.toggle_sort_reverse();
+            } else {
+                app.cycle_sort_key();
+            }
+        });
+        self.info.add_controller(info_click);
+        self.info.set_cursor_from_name(Some("pointer"));
+        self.info.set_tooltip_text(Some("Click to cycle sort · right-click to reverse"));
 
         // Clicks: plain selects, shift/ctrl-click mark a range.
         let weak = Rc::downgrade(self);
@@ -994,13 +1012,13 @@ impl App {
         // First, so a narrow window never ellipsizes it away.
         let mut hints: Vec<(&str, &str)> = vec![("?", "keys")];
         if session.pending_rotations() > 0 {
-            hints.push((":", "save rotations"));
+            hints.push(("ctrl+k", "save rotations"));
         }
         let marked = session.selection().len();
         let count = format!("bin {marked} images");
         let unbin_key;
         if session.has_range() {
-            hints.extend([("0-9", count.as_str()), ("same key", "unbin"), ("m", "mark"), ("c", "compare"), ("v esc", "end range")]);
+            hints.extend([("0-9", count.as_str()), ("same key", "unbin"), ("m", "mark"), ("c", "compare"), ("esc", "end range")]);
         } else if self.view.borrow().is_empty() {
             if session.has_filter() {
                 hints.extend([("/", "edit filter"), ("esc", "clear filter")]);
@@ -1009,9 +1027,9 @@ impl App {
             }
         } else if self.preview.is_comparing() {
             if self.preview.is_actual_size() {
-                hints.extend([("drag / shift+←↓↑→", "pan both"), ("z", "fit"), ("←→", "step B"), ("C", "pin A"), ("c esc", "done")]);
+                hints.extend([("drag / shift+←↓↑→", "pan both"), ("z", "fit"), ("←→", "step B"), ("shift+c", "pin A"), ("c esc", "done")]);
             } else {
-                hints.extend([("←→", "step B"), ("C", "pin A"), ("z", "1:1 sync"), ("0-9", "bin B"), ("c esc", "done")]);
+                hints.extend([("←→", "step B"), ("shift+c", "pin A"), ("z", "1:1 sync"), ("0-9", "bin B"), ("c esc", "done")]);
             }
         } else if self.enlarged.get() {
             if self.preview.is_actual_size() {
@@ -1029,21 +1047,19 @@ impl App {
             let is_marked = session.selected().is_some_and(|id| session.image(id).mark);
             hints.push(("m", if is_marked { "unmark" } else { "mark" }));
             if session.manual_sort() {
-                hints.extend([("H L", "reorder"), ("s", "unsort")]);
-            } else if in_workspace {
-                hints.push(("s", "sort"));
+                hints.push(("alt+←→", "reorder"));
             }
             if session.has_filter() {
-                hints.extend([("/", "filter"), ("esc", "clear filter"), (":", "actions")]);
+                hints.extend([("/", "filter"), ("esc", "clear filter"), ("ctrl+k", "actions")]);
             } else if in_workspace {
-                hints.extend([("esc", "all"), (":", "actions")]);
+                hints.extend([("esc", "all"), ("ctrl+k", "actions")]);
             } else {
                 let switch = if matches!(*self.source.borrow(), Source::Library) {
                     ("ctrl+o", "folders")
                 } else {
                     ("ctrl+l", "library")
                 };
-                hints.extend([("alt+0-9", "show bin"), switch, ("/", "filter"), (":", "commands")]);
+                hints.extend([("alt+0-9", "show bin"), switch, ("/", "filter"), ("ctrl+k", "commands")]);
             }
         }
         let markup: Vec<String> = hints
@@ -1192,12 +1208,22 @@ impl App {
         lefts.len().max(1)
     }
 
-    fn select_position(self: &Rc<Self>, position: usize) {
+    fn select_position(self: &Rc<Self>, position: usize, extend: bool) {
         let id = self.view.borrow().get(position).copied();
         if id.is_none() {
             return;
         }
-        self.session.borrow_mut().select(id);
+        {
+            let mut session = self.session.borrow_mut();
+            if extend {
+                if !session.has_range() {
+                    session.toggle_range();
+                }
+            } else {
+                session.clear_range();
+            }
+            session.select(id);
+        }
         self.hovered.set(None);
         self.sync();
     }
@@ -1226,13 +1252,13 @@ impl App {
         self.sync();
     }
 
-    fn navigate(self: &Rc<Self>, columns: isize, rows: isize) {
+    fn navigate(self: &Rc<Self>, columns: isize, rows: isize, extend: bool) {
         let len = self.view.borrow().len();
         if len == 0 {
             return;
         }
         let Some(current) = self.selected_position() else {
-            return self.select_position(0);
+            return self.select_position(0, false);
         };
         let mut target = current.saturating_add_signed(columns).min(len - 1);
         if rows != 0 {
@@ -1243,10 +1269,12 @@ impl App {
                 target = moved as usize;
             } else if moved > 0 && current / width < (len - 1) / width {
                 target = len - 1; // short last row: land on its last image
+            } else if moved < 0 {
+                target = 0;
             }
         }
-        if target != current {
-            self.select_position(target);
+        if target != current || (!extend && self.session.borrow().has_range()) {
+            self.select_position(target, extend);
         }
     }
 
@@ -1519,8 +1547,8 @@ impl App {
         self.say(&text, count == 0);
     }
 
-    /// Copy paths to the clipboard: the marked images, or everything shown.
-    fn yank(self: &Rc<Self>, everything: bool) {
+    /// Copy paths to the clipboard: the selected image(s), or everything shown.
+    pub(super) fn yank(self: &Rc<Self>, everything: bool) {
         let session = self.session.borrow();
         let ids = if everything { self.view.borrow().clone() } else { session.selection() };
         let paths: Vec<String> = ids.iter().map(|&id| session.image(id).path.display().to_string()).collect();
@@ -1588,18 +1616,6 @@ impl App {
         });
     }
 
-    fn jump_to_binned(self: &Rc<Self>, forward: bool) {
-        let next = self.session.borrow().next_binned(forward);
-        match next {
-            Some(id) => {
-                self.session.borrow_mut().select(Some(id));
-                self.hovered.set(None);
-                self.sync();
-            }
-            None => self.say("no other binned image here", false),
-        }
-    }
-
     /// `m`: the one non-exclusive set, on top of whatever bin an image is in.
     fn toggle_mark(self: &Rc<Self>) {
         let marked = self.session.borrow().selection();
@@ -1618,11 +1634,6 @@ impl App {
         self.sync();
     }
 
-    fn toggle_range(self: &Rc<Self>) {
-        self.session.borrow_mut().toggle_range();
-        self.sync();
-    }
-
     /// `Ctrl+A`: select everything in the active view as a range.
     fn select_all(self: &Rc<Self>) {
         let view = self.view.borrow();
@@ -1637,9 +1648,11 @@ impl App {
         }
     }
 
-    fn toggle_advance(self: &Rc<Self>) {
-        self.advance.set(!self.advance.get());
+    pub(super) fn toggle_advance(self: &Rc<Self>) {
+        let on = !self.advance.get();
+        self.advance.set(on);
         self.update_status();
+        self.say(if on { "auto-advance on" } else { "auto-advance off" }, false);
     }
 
     fn show_workspace(self: &Rc<Self>, view: u8) {
@@ -1660,14 +1673,14 @@ impl App {
         self.say(if changed { what } else { "nothing to take back" }, false);
     }
 
-    /// `o`: what unsorted views are ordered by. Reads files, so off-thread.
-    fn cycle_sort_key(self: &Rc<Self>) {
+    /// Cycle what unsorted views are ordered by. Reads files, so off-thread.
+    pub(super) fn cycle_sort_key(self: &Rc<Self>) {
         self.sort_key.set(self.sort_key.get().next());
         self.apply_sort_key();
     }
 
-    /// `O`: reverse the current unsorted order (e.g. newest or largest first).
-    fn toggle_sort_reverse(self: &Rc<Self>) {
+    /// Reverse the current unsorted order (e.g. newest or largest first).
+    pub(super) fn toggle_sort_reverse(self: &Rc<Self>) {
         self.sort_reversed.set(!self.sort_reversed.get());
         self.apply_sort_key();
     }
@@ -1730,9 +1743,11 @@ impl App {
         });
     }
 
-    fn toggle_sort(self: &Rc<Self>) {
+    pub(super) fn toggle_sort(self: &Rc<Self>) {
         self.session.borrow_mut().toggle_manual_sort();
         self.sync();
+        let manual = self.session.borrow().manual_sort();
+        self.say(if manual { "manual order on (Alt+←/→ or drag)" } else { "automatic sort restored" }, false);
     }
 
     fn move_selected(self: &Rc<Self>, delta: isize) {
@@ -1770,9 +1785,11 @@ impl App {
         });
     }
 
-    fn toggle_names(&self) {
-        self.show_names.set(!self.show_names.get());
+    pub(super) fn toggle_names(self: &Rc<Self>) {
+        let on = !self.show_names.get();
+        self.show_names.set(on);
         self.restyle_cells();
+        self.say(if on { "filenames shown" } else { "filenames hidden" }, false);
     }
 
     /// `+` / `-`: step through the cell sizes.
@@ -1932,6 +1949,14 @@ impl App {
         handled
     }
 
+    fn request_quit(self: &Rc<Self>) {
+        if self.print_mode {
+            self.window.close();
+        } else {
+            glib::spawn_future_local(commands::confirm_quit(self.clone()));
+        }
+    }
+
     fn handle_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         use gdk::Key;
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
@@ -1941,38 +1966,43 @@ impl App {
         let digit = key.to_unicode().and_then(|c| c.to_digit(10)).map(|d| d as u8);
 
         match (key, digit) {
-            // The 0 key is the tenth workspace.
+            // ── Alt+ : views & manual reorder ───────────────────────────
             (_, Some(d)) if alt && !ctrl => self.show_workspace(if d == 0 { 10 } else { d }),
-            (Key::a, _) if alt && !ctrl => self.show_workspace(0),
-            (Key::m, _) if alt && !ctrl => self.show_workspace(MARKED),
-            (Key::u | Key::grave | Key::dead_grave, _) if alt && !ctrl => self.show_workspace(UNBINNED),
-            (_, Some(d)) if !ctrl => self.toggle_bin(if d == 0 { 10 } else { d }),
-            (Key::a, _) if ctrl && !alt => self.select_all(),
-            (Key::c, _) if ctrl && !alt => self.copy_image_resized(CLIPBOARD_MAX_EDGE),
-            (Key::f, _) if ctrl && !alt => {
+            (Key::m | Key::M, _) if alt && !ctrl => self.show_workspace(MARKED),
+            (Key::u | Key::U, _) if alt && !ctrl => self.show_workspace(UNBINNED),
+            (Key::Left, _) if alt && !ctrl => self.move_selected(-1),
+            (Key::Right, _) if alt && !ctrl => self.move_selected(1),
+
+            // ── Ctrl+ : desktop standard app/file/search/edit/clipboard ─
+            (Key::a | Key::A, _) if ctrl && !alt => self.select_all(),
+            (Key::c | Key::C, _) if ctrl && shift && !alt => self.yank(false),
+            (Key::c | Key::C, _) if ctrl && !alt => self.copy_image_resized(CLIPBOARD_MAX_EDGE),
+            (Key::e | Key::E, _) if ctrl && !alt => {
+                glib::spawn_future_local(commands::run_export_jpeg(self.clone()));
+            }
+            (Key::f | Key::F, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_filter(self.clone(), false));
             }
-            (Key::F, _) if ctrl && !alt => {
-                glib::spawn_future_local(commands::run_library_search(self.clone()));
-            }
-            (Key::k, _) if ctrl => self.palette.open_commands(),
-            (Key::l, _) if ctrl && !alt => {
+            (Key::k | Key::K, _) if ctrl && !alt => self.palette.open_commands(),
+            (Key::l | Key::L, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_open_library(self.clone()));
             }
-            (Key::O, _) if ctrl && !alt => {
+            (Key::o | Key::O, _) if ctrl && shift && !alt => {
                 glib::spawn_future_local(commands::run_add(self.clone()));
             }
-            (Key::o, _) if ctrl && !alt => {
+            (Key::o | Key::O, _) if ctrl && !alt => {
                 glib::spawn_future_local(commands::run_open(self.clone()));
             }
-            (Key::r, _) if ctrl && !alt => self.undo(true),
+            (Key::q | Key::Q, _) if ctrl && !alt => self.request_quit(),
+            (Key::z | Key::Z, _) if ctrl && shift && !alt => self.undo(true),
+            (Key::y | Key::Y, _) if ctrl && !alt => self.undo(true),
+            (Key::z | Key::Z, _) if ctrl && !alt => self.undo(false),
             _ if ctrl || alt => return glib::Propagation::Proceed,
-            (Key::colon, _) => self.palette.open_commands(),
+
+            // ── Unmodified : fast 1-hand culling, viewing & navigation ──
+            (_, Some(d)) => self.toggle_bin(if d == 0 { 10 } else { d }),
             (Key::slash, _) => {
                 glib::spawn_future_local(commands::run_filter(self.clone(), false));
-            }
-            (Key::t, _) => {
-                glib::spawn_future_local(commands::run_filter(self.clone(), true));
             }
             (Key::p | Key::P, _) => {
                 glib::spawn_future_local(commands::run_name_people(self.clone()));
@@ -1983,35 +2013,13 @@ impl App {
             (Key::bracketright, _) => {
                 glib::spawn_future_local(commands::step_sibling(self.clone(), true));
             }
-            (Key::exclam, _) => {
-                glib::spawn_future_local(commands::run_shell(self.clone()));
-            }
-            (Key::question, _) => self.palette.open_help(),
-            (Key::q, _) => {
-                if self.print_mode {
-                    self.window.close();
-                } else {
-                    glib::spawn_future_local(commands::confirm_quit(self.clone()));
-                }
-            }
-            (Key::s, _) => self.toggle_sort(),
-            (Key::o, _) => self.cycle_sort_key(),
-            (Key::O, _) => self.toggle_sort_reverse(),
+            (Key::F1 | Key::question, _) => self.palette.open_help(),
+            (Key::q, _) => self.request_quit(),
             (Key::c, _) => self.toggle_compare(),
             (Key::C, _) => self.repin_compare(),
-            (Key::y, _) => self.yank(false),
-            (Key::Y, _) => self.yank(true),
             (Key::r, _) => self.rotate(1),
             (Key::R, _) => self.rotate(-1),
-            (Key::n, _) => self.jump_to_binned(true),
-            (Key::N, _) => self.jump_to_binned(false),
-            (Key::a, _) => self.toggle_advance(),
             (Key::m, _) => self.toggle_mark(),
-            (Key::v, _) => self.toggle_range(),
-            (Key::Escape, _) if self.session.borrow().has_range() => self.toggle_range(),
-            (Key::u, _) => self.undo(false),
-            (Key::U, _) => self.undo(true),
-            (Key::f, _) => self.toggle_names(),
             (Key::plus | Key::equal | Key::KP_Add, _) => self.resize_cells(1),
             (Key::minus | Key::KP_Subtract, _) => self.resize_cells(-1),
             (Key::i, _) => self.preview.toggle_info(),
@@ -2019,26 +2027,32 @@ impl App {
                 let on = self.preview.toggle_faces();
                 self.say(if on { "face boxes on" } else { "face boxes off" }, false);
             }
-            // At actual pixels the reorder keys pan instead.
-            (Key::Left | Key::H, _) if shift && panning => self.preview.pan(-0.25, 0.0),
-            (Key::Right | Key::L, _) if shift && panning => self.preview.pan(0.25, 0.0),
-            (Key::Up | Key::K, _) if shift && panning => self.preview.pan(0.0, -0.25),
-            (Key::Down | Key::J, _) if shift && panning => self.preview.pan(0.0, 0.25),
-            (Key::Left, _) if shift => self.move_selected(-1),
-            (Key::Right, _) if shift => self.move_selected(1),
-            (Key::H, _) => self.move_selected(-1),
-            (Key::L, _) => self.move_selected(1),
-            (Key::Left | Key::h, _) => self.navigate(-1, 0),
-            (Key::Right | Key::l, _) => self.navigate(1, 0),
-            (Key::Up | Key::k, _) => self.navigate(0, -1),
-            (Key::Down | Key::j, _) => self.navigate(0, 1),
-            (Key::Home | Key::g, _) => self.select_position(0),
-            (Key::End | Key::G, _) => {
-                let len = self.view.borrow().len();
-                self.select_position(len.saturating_sub(1));
-            }
-            (Key::Return | Key::KP_Enter | Key::space, _) => self.toggle_enlarged(),
             (Key::z, _) => self.toggle_actual_size(),
+            (Key::Return | Key::KP_Enter | Key::space, _) => self.toggle_enlarged(),
+
+            // ── Arrows / Home / End / PageUp / PageDown ─────────────────
+            // At 1:1 zoom, Shift+Arrows pan; in grid, Shift+Arrows extend range selection.
+            (Key::Left, _) if shift && panning => self.preview.pan(-0.25, 0.0),
+            (Key::Right, _) if shift && panning => self.preview.pan(0.25, 0.0),
+            (Key::Up, _) if shift && panning => self.preview.pan(0.0, -0.25),
+            (Key::Down, _) if shift && panning => self.preview.pan(0.0, 0.25),
+            (Key::Left, _) => self.navigate(-1, 0, shift && !self.enlarged.get()),
+            (Key::Right, _) => self.navigate(1, 0, shift && !self.enlarged.get()),
+            (Key::Up, _) => self.navigate(0, -1, shift && !self.enlarged.get()),
+            (Key::Down, _) => self.navigate(0, 1, shift && !self.enlarged.get()),
+            (Key::Page_Up, _) => self.navigate(0, -5, shift && !self.enlarged.get()),
+            (Key::Page_Down, _) => self.navigate(0, 5, shift && !self.enlarged.get()),
+            (Key::Home, _) => self.select_position(0, shift && !self.enlarged.get()),
+            (Key::End, _) => {
+                let len = self.view.borrow().len();
+                self.select_position(len.saturating_sub(1), shift && !self.enlarged.get());
+            }
+
+            // ── Esc : peel back one layer at a time ─────────────────────
+            (Key::Escape, _) if self.session.borrow().has_range() => {
+                self.session.borrow_mut().clear_range();
+                self.sync();
+            }
             (Key::Escape, _) if self.preview.is_actual_size() => self.toggle_actual_size(),
             (Key::Escape, _) if self.preview.is_comparing() => self.exit_compare(),
             (Key::Escape, _) if self.enlarged.get() => self.toggle_enlarged(),

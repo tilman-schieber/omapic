@@ -489,6 +489,7 @@ impl Session {
     }
 
     /// The next (or previous) binned image in the active view, wrapping around.
+    #[allow(dead_code)]
     pub fn next_binned(&self, forward: bool) -> Option<ImageId> {
         let visible = self.visible();
         let len = visible.len();

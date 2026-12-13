@@ -24,9 +24,13 @@ enum Command {
     Open,
     Add,
     SearchLibrary,
+    FilterFromPhoto,
     NamePeople,
     Transfer(Op),
     Rename,
+    ExportJpeg,
+    CopyImageSized,
+    CopyAllPaths,
     ContactSheet,
     SaveRotations,
     Shell,
@@ -36,8 +40,11 @@ enum Command {
     RenamePerson,
     NotAFace,
     RejectTag,
-    CopyImageSized,
-    ExportJpeg,
+    ToggleAdvance,
+    ToggleNames,
+    CycleSort,
+    ReverseSort,
+    ToggleManualSort,
     OpenFolder,
     Unbin,
     Help,
@@ -46,17 +53,19 @@ enum Command {
 
 const COMMANDS: &[(&str, Command)] = &[
     ("Open entire indexed library (Ctrl+L)", Command::OpenLibrary),
-    ("Open folder… (new session)", Command::Open),
-    ("Add folder to what is shown…", Command::Add),
+    ("Open folder… (Ctrl+O)", Command::Open),
+    ("Add folder to what is shown… (Ctrl+Shift+O)", Command::Add),
     ("Search indexed library… (new session)", Command::SearchLibrary),
-    ("Name people (face clusters)…", Command::NamePeople),
+    ("Filter from selected photo's tags", Command::FilterFromPhoto),
+    ("Name people (face clusters)… (p)", Command::NamePeople),
+    ("Export workspace as resized JPEGs… (Ctrl+E)", Command::ExportJpeg),
+    ("Copy image to clipboard (choose size)…", Command::CopyImageSized),
+    ("Copy all shown file paths to clipboard", Command::CopyAllPaths),
     ("Move workspace to folder…", Command::Transfer(Op::Move)),
     ("Copy workspace to folder…", Command::Transfer(Op::Copy)),
     ("Symlink workspace into folder…", Command::Transfer(Op::Symlink)),
     ("Hard-link workspace into folder…", Command::Transfer(Op::Hardlink)),
     ("Rename files in workspace according to current order…", Command::Rename),
-    ("Export workspace as resized JPEGs…", Command::ExportJpeg),
-    ("Copy image to clipboard (choose size)…", Command::CopyImageSized),
     ("Create contact sheet…", Command::ContactSheet),
     ("Save rotations to files…", Command::SaveRotations),
     ("Run shell command on workspace…", Command::Shell),
@@ -66,9 +75,14 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Rename / merge person…", Command::RenamePerson),
     ("Mark faces in workspace as not a face…", Command::NotAFace),
     ("Reject AI tag from workspace…", Command::RejectTag),
+    ("Toggle auto-advance on bin/mark", Command::ToggleAdvance),
+    ("Toggle filenames under thumbnails", Command::ToggleNames),
+    ("Cycle sort order (name / date / size…)", Command::CycleSort),
+    ("Reverse sort order", Command::ReverseSort),
+    ("Toggle manual order (Alt+←/→ or drag)", Command::ToggleManualSort),
     ("Open containing folder", Command::OpenFolder),
     ("Remove selected image from workspace", Command::Unbin),
-    ("Keyboard shortcuts", Command::Help),
+    ("Keyboard shortcuts (F1 / ?)", Command::Help),
     ("Open full manual (browser)", Command::Manual),
 ];
 
@@ -108,9 +122,9 @@ pub async fn run_add(app: Rc<App>) {
     execute(app, Command::Add).await;
 }
 
-/// `!` goes straight to the shell prompt.
-pub async fn run_shell(app: Rc<App>) {
-    execute(app, Command::Shell).await;
+/// `Ctrl+E`: export currently shown images as resized JPEGs.
+pub async fn run_export_jpeg(app: Rc<App>) {
+    execute(app, Command::ExportJpeg).await;
 }
 
 /// `[` / `]`: jump to previous / next sibling directory containing images.
@@ -234,6 +248,10 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::Open => open(&app).await,
         Command::Add => add(&app).await,
         Command::SearchLibrary => search_library(&app).await,
+        Command::FilterFromPhoto => {
+            run_filter(app.clone(), true).await;
+            Ok(None)
+        }
         Command::NamePeople => name_people(&app).await,
         Command::Shell => shell(&app).await,
         Command::Transfer(op) => transfer(&app, op).await,
@@ -247,7 +265,31 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::NotAFace => not_a_face(&app).await,
         Command::RejectTag => reject_tag(&app).await,
         Command::CopyImageSized => copy_image_sized(&app).await,
+        Command::CopyAllPaths => {
+            app.yank(true);
+            Ok(None)
+        }
         Command::ExportJpeg => export_jpeg(&app).await,
+        Command::ToggleAdvance => {
+            app.toggle_advance();
+            Ok(None)
+        }
+        Command::ToggleNames => {
+            app.toggle_names();
+            Ok(None)
+        }
+        Command::CycleSort => {
+            app.cycle_sort_key();
+            Ok(None)
+        }
+        Command::ReverseSort => {
+            app.toggle_sort_reverse();
+            Ok(None)
+        }
+        Command::ToggleManualSort => {
+            app.toggle_sort();
+            Ok(None)
+        }
         Command::OpenFolder => open_folder(&app),
         Command::Unbin => {
             app.assign(None);
