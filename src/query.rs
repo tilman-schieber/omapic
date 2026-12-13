@@ -131,6 +131,103 @@ pub enum Atom {
     Time(TimeRange),
     /// `tagged` (has any AI metadata row) / `untagged`
     Tagged(bool),
+    /// GPS area, e.g. from the map view: `near:52.95/13.2/3km`, `area:S/W/N/E` (degrees)
+    Geo(GeoArea),
+}
+
+/// Coordinates in 1e-5 degrees (~1 m) so the query stays `Eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoArea {
+    Near { lat: i32, lon: i32, radius_m: u32 },
+    Box { south: i32, west: i32, north: i32, east: i32 },
+}
+
+const GEO_SCALE: f64 = 1e5;
+
+impl GeoArea {
+    pub fn near(lat: f64, lon: f64, radius_m: f64) -> Self {
+        GeoArea::Near {
+            lat: (lat * GEO_SCALE).round() as i32,
+            lon: (lon * GEO_SCALE).round() as i32,
+            radius_m: radius_m.round().max(1.0) as u32,
+        }
+    }
+
+    pub fn bbox(south: f64, west: f64, north: f64, east: f64) -> Self {
+        let s = |v: f64| (v * GEO_SCALE).round() as i32;
+        GeoArea::Box { south: s(south.min(north)), west: s(west), north: s(south.max(north)), east: s(east) }
+    }
+
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        match *self {
+            GeoArea::Near { lat: clat, lon: clon, radius_m } => {
+                haversine_m(lat, lon, clat as f64 / GEO_SCALE, clon as f64 / GEO_SCALE) <= radius_m as f64
+            }
+            GeoArea::Box { south, west, north, east } => {
+                let (lat, lon) = ((lat * GEO_SCALE).round() as i32, (lon * GEO_SCALE).round() as i32);
+                let in_lon = if west <= east { (west..=east).contains(&lon) } else { lon >= west || lon <= east };
+                (south..=north).contains(&lat) && in_lon
+            }
+        }
+    }
+
+    /// The query word for this area (`near:…` / `area:…`), short but ~1 m precise.
+    pub fn token(&self) -> String {
+        let d = |v: i32| {
+            let s = format!("{:.5}", v as f64 / GEO_SCALE);
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        match *self {
+            GeoArea::Near { lat, lon, radius_m } if radius_m % 1000 == 0 => {
+                format!("near:{}/{}/{}km", d(lat), d(lon), radius_m / 1000)
+            }
+            GeoArea::Near { lat, lon, radius_m } => format!("near:{}/{}/{radius_m}m", d(lat), d(lon)),
+            GeoArea::Box { south, west, north, east } => {
+                format!("area:{}/{}/{}/{}", d(south), d(west), d(north), d(east))
+            }
+        }
+    }
+
+    fn parse(key: &str, value: &str) -> Option<Self> {
+        let parts: Vec<&str> = value.split('/').collect();
+        let num = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        match (key, parts.as_slice()) {
+            ("near", [lat, lon, rest @ ..]) if rest.len() <= 1 => {
+                let (lat, lon) = (num(lat)?, num(lon)?);
+                let radius = match rest.first() {
+                    None => 1000.0,
+                    Some(r) => {
+                        let r = r.trim();
+                        if let Some(km) = r.strip_suffix("km") {
+                            num(km)? * 1000.0
+                        } else if let Some(m) = r.strip_suffix('m') {
+                            num(m)?
+                        } else {
+                            num(r)? * 1000.0
+                        }
+                    }
+                };
+                ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && radius > 0.0)
+                    .then(|| GeoArea::near(lat, lon, radius))
+            }
+            ("area", [s, w, n, e]) => Some(GeoArea::bbox(num(s)?, num(w)?, num(n)?, num(e)?)),
+            _ => None,
+        }
+    }
+}
+
+fn is_geo_word(word: &str) -> bool {
+    let lower = word.trim_start_matches(['-', '!']).to_ascii_lowercase();
+    lower.starts_with("near:") || lower.starts_with("area:")
+}
+
+/// Great-circle distance in metres.
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = p2 - p1;
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * a.sqrt().min(1.0).asin()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +255,20 @@ impl Query {
 
     pub fn is_empty(&self) -> bool {
         self.expr.is_none()
+    }
+
+    /// The same query without its `near:` / `area:` words.
+    pub fn without_geo(&self) -> Query {
+        let kept: Vec<&str> = self.raw.split_whitespace().filter(|w| !is_geo_word(w)).collect();
+        Query::parse(&kept.join(" "))
+    }
+
+    /// The query with its geo words replaced by `area`.
+    pub fn with_geo(&self, area: &GeoArea) -> Query {
+        let mut kept: Vec<String> =
+            self.raw.split_whitespace().filter(|w| !is_geo_word(w)).map(str::to_string).collect();
+        kept.push(area.token());
+        Query::parse(&kept.join(" "))
     }
 
     pub fn matches(&self, path: &Path, meta: Option<&ImageMeta>) -> bool {
@@ -224,6 +335,7 @@ fn eval_atom(atom: &Atom, path_lower: &str, meta: Option<&ImageMeta>) -> bool {
         Atom::Months(range) => matches_month_range(range, path_lower, meta),
         Atom::Time(range) => meta.and_then(|m| m.mtime).is_some_and(|ts| range.matches_ts(ts)),
         Atom::Tagged(want) => meta.is_some() == *want,
+        Atom::Geo(area) => meta.and_then(|m| m.coords).is_some_and(|(lat, lon)| area.contains(lat, lon)),
     }
 }
 
@@ -335,6 +447,8 @@ fn tokenize(input: &str) -> Vec<Token> {
                                     | "year"
                                     | "month"
                                     | "time"
+                                    | "near"
+                                    | "area"
                             ) {
                                 key = Some(lower);
                                 i += 1;
@@ -550,6 +664,7 @@ fn word_to_atom(prefix: Option<char>, key: Option<&str>, value: &str, quoted: bo
             .map(Atom::Date)
             .or_else(|| parse_month_range(&lower, false).map(Atom::Months)),
         (_, Some("time")) => parse_time_range(&lower, true).map(Atom::Time),
+        (_, Some(key @ ("near" | "area"))) => GeoArea::parse(key, &lower).map(Atom::Geo),
         _ => {
             if !quoted {
                 if lower == "tagged" {
@@ -1234,6 +1349,35 @@ pub fn apply_completion(input: &str, completion: &str, as_or: bool) -> String {
 mod tests {
     use super::*;
 
+    fn geo_meta(lat: f64, lon: f64) -> ImageMeta {
+        ImageMeta { coords: Some((lat, lon)), ..ImageMeta::default() }
+    }
+
+    #[test]
+    fn geo_words_parse_match_and_round_trip() {
+        let p = Path::new("/x.jpg");
+        let berlin = geo_meta(52.52, 13.405);
+        let potsdam = geo_meta(52.39, 13.06);
+        let q = Query::parse("near:52.52/13.4/5km");
+        assert!(q.matches(p, Some(&berlin)));
+        assert!(!q.matches(p, Some(&potsdam)));
+        assert!(!q.matches(p, Some(&ImageMeta::default())));
+        let q = Query::parse("area:52.3/13.0/52.6/13.5 #lake");
+        assert!(!q.matches(p, Some(&potsdam)), "tag must still apply");
+        let tagged = ImageMeta { tags: vec!["lake".into()], ..potsdam.clone() };
+        assert!(q.matches(p, Some(&tagged)));
+        let rio = geo_meta(-22.95, -43.21);
+        assert!(Query::parse("area:-23.1/-43.5/-22.8/-43.1").matches(p, Some(&rio)));
+        let area = GeoArea::bbox(-23.1, -43.5, -22.8, -43.1);
+        assert_eq!(area.token(), "area:-23.1/-43.5/-22.8/-43.1");
+        assert_eq!(GeoArea::near(52.5, 13.4, 3000.0).token(), "near:52.5/13.4/3km");
+        assert_eq!(Query::parse(&area.token()).expr, Some(Expr::Atom(Atom::Geo(area))));
+        // Swapping the area keeps the rest of the filter.
+        let q = Query::parse("@jonas near:1/2/3km").with_geo(&area);
+        assert_eq!(q.raw, "@jonas area:-23.1/-43.5/-22.8/-43.1");
+        assert_eq!(q.without_geo().raw, "@jonas");
+    }
+
     fn meta(people: &[&str], tags: &[&str], caption: &str, faces: usize) -> ImageMeta {
         ImageMeta {
             people: people.iter().map(|s| s.to_lowercase()).collect(),
@@ -1245,6 +1389,7 @@ mod tests {
             mtime: None,
             face_count: faces,
             faces: Vec::new(),
+            coords: None,
         }
     }
 

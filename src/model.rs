@@ -402,6 +402,19 @@ impl Session {
         (count, compute_facets(matched_metas, prio))
     }
 
+    /// Ids in the active base view (bin / marked / all) matching `query`, in natural order.
+    /// The map view uses it with the filter minus its `near:`/`area:` words.
+    pub fn ids_matching(&self, query: &Query) -> Vec<ImageId> {
+        self.natural
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let entry = &self.images[id];
+                self.in_base_view(self.active, id) && query.matches_lower(&entry.path_lower, entry.meta.as_ref())
+            })
+            .collect()
+    }
+
     /// Image ids shown in the active view, in display order.
     pub fn visible(&self) -> Vec<ImageId> {
         self.view_order(self.active)

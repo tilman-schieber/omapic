@@ -61,6 +61,7 @@ omapicd scan [OPTIONS] <DIR_OR_FILE>...      # one-shot index (resumable; skips 
 
 # assign-face / reject-face / not-a-face-id / reassign also swap the old person's display name in the caption
 # (whole word, e.g. "Jonas laughing" → "Leonel laughing"); without a new name they report "caption still mentions …".
+omapicd maps pull [--force]                  # Natural Earth base map → ~/.local/share/omapic/maps (*.rings, places.tsv)
 omapicd rules apply [--jobs N]               # re-apply ~/.config/omapic/tag-rules.toml to all images (source='rule')
 omapicd rules check <PATH>...                # show make/model/lens, colorfulness and matching rule tags
 omapicd rules path                           # print (and create if missing) the rule file location
@@ -75,6 +76,7 @@ omapicd watch [--fast] [--cpu] [--backend ...] [--model ...] [--ollama-url ...] 
 **Two-stage pipeline notes:**
 - **Stage 1 (`--fast`)**: SCRFD face detection + 5-point alignment + ArcFace 512-dim recognition/clustering (`MIN_CLUSTER_SIZE = 3`) + 125-concept SigLIP 2 zero-shot tagging + offline EXIF GPS reverse-geocoding.
 - **Stage 2 (Ollama or Claude VLM)**: short caption (≤ 15 words) + 2–5 single-word tags (multi-word/hyphenated tags are dropped), enriched with capture time (EXIF/filename, incl. time of day so light is described correctly), GPS location, and already-named people (with left/center/right hints when ≤ 8 faces). The prompt forbids head counts, listing people, and repeating date/season/place names (those are indexed separately); names are used only for a clearly identified person doing something, and famous visible landmarks are named. Stage 1 ONNX sessions are automatically skipped if only Stage 2 is pending, and dropped before Stage 2 starts so ONNX and Ollama do not compete for RAM/VRAM.
+- **Map view** (`src/ui/map.rs`, key `g`): a `gtk::Stack` swaps the grid for a cairo `DrawingArea`. Base map = Natural Earth rings converted by `omapicd maps pull` (`omapicd/src/maps.rs`, format `OMRINGS1`: u32 count, per ring u32 n + f32 bbox + f32 lon/lat pairs; 50m layers zoomed out, 10m above `DETAIL_SCALE`). Photos come from `Session::ids_matching(filter.without_geo())` and `ImageMeta::coords` (images.lat/lon); picking writes a `near:`/`area:` word (`query::GeoArea`, 1e-5° integers so `Atom` stays `Eq`) via `Query::with_geo`. OSM detail zoom is planned, not built.
 - **Rule tags** (`omapicd/src/rules.rs`, defaults in `omapicd/src/default_tag_rules.toml`): `[[rule]]` entries with `tags` plus case-insensitive regex conditions on EXIF `make`/`model`/`lens` and the full `path`, and `bw = true` (Hasler–Süsstrunk colorfulness < 2.0, stored in `images.colorfulness`). Applied in Stage 1 for new photos; stored with `source = 'rule'` so Stage 2 never deletes them (VLM upserts keep `source = 'rule'` on conflict). Tag rejections are respected.
 - **Run long scans in an isolated systemd user unit**, never inside the user's terminal session cgroup (prevents `systemd-oomd` from killing the terminal):
   ```bash

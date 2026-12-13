@@ -42,6 +42,7 @@ enum Command {
     NotAFace,
     RejectTag,
     EditCaption,
+    WorldMap,
     FixFaces,
     ToggleAdvance,
     ToggleNames,
@@ -81,6 +82,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("Reject AI tag from workspace…", Command::RejectTag),
     ("Edit caption of selected photo… (e)", Command::EditCaption),
     ("Fix faces in selected photo… (f)", Command::FixFaces),
+    ("World map of shown photos (g)", Command::WorldMap),
     ("Toggle auto-advance on bin/mark", Command::ToggleAdvance),
     ("Toggle filenames under thumbnails", Command::ToggleNames),
     ("Cycle sort order (name / date / size…)", Command::CycleSort),
@@ -404,6 +406,10 @@ async fn execute(app: Rc<App>, command: Command) {
         Command::NamePeople => name_people(&app).await,
         Command::EditCaption => edit_caption(&app).await,
         Command::FixFaces => fix_faces(&app).await,
+        Command::WorldMap => {
+            app.toggle_map();
+            Ok(None)
+        }
         Command::Shell => shell(&app).await,
         Command::Transfer(op) => transfer(&app, op).await,
         Command::Rename => rename(&app).await,

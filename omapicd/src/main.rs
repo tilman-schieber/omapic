@@ -2,6 +2,7 @@ mod cluster;
 mod db;
 mod faces;
 mod geo;
+mod maps;
 mod models;
 mod pipeline;
 mod rules;
@@ -106,6 +107,11 @@ enum Cmd {
         #[command(subcommand)]
         action: PeopleCmd,
     },
+    /// Offline base map for the omapic map view (Natural Earth, public domain)
+    Maps {
+        #[command(subcommand)]
+        action: MapsCmd,
+    },
     /// Rule tags from EXIF camera, folder names and a black & white check (~/.config/omapic/tag-rules.toml)
     Rules {
         #[command(subcommand)]
@@ -183,6 +189,16 @@ enum PeopleCmd {
     RejectFace { face_id: i64 },
     /// Permanently mark a single face detection by ID as not-a-face
     NotAFaceId { face_id: i64 },
+}
+
+#[derive(Subcommand)]
+enum MapsCmd {
+    /// Download and convert the world map layers (~20 MB) to ~/.local/share/omapic/maps
+    Pull {
+        /// Download again even if the files exist
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -362,6 +378,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+        Cmd::Maps { action: MapsCmd::Pull { force } } => maps::pull(force),
         Cmd::Rules { action: RulesCmd::Apply { jobs } } => {
             let rule_set = rules::RuleSet::load_or_init()?;
             let mut db = Db::open(&db_path)?;

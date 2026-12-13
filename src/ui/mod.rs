@@ -5,6 +5,7 @@ mod commands;
 mod debug;
 mod grid;
 mod item;
+mod map;
 mod palette;
 mod people;
 mod preview;
@@ -24,6 +25,7 @@ use crate::model::{DirtyItems, ImageId, MARKED, Session, UNBINNED, WORKSPACES, b
 use crate::theme::{self, Theme};
 use crate::thumbs::{Thumbnail, Thumbnailer};
 use item::ImageItem;
+use map::{MapPoint, MapView};
 use palette::Palette;
 use people::PeopleOverlay;
 use preview::{Preview, Shot};
@@ -59,7 +61,8 @@ const HELP_RIGHT: &str = "\
 <b>Ctrl+L</b>          open entire indexed library
 <b>Ctrl+O</b>          open folder (<b>Ctrl+Shift+O</b> add)
 <b>[</b>  <b>]</b>            previous / next sibling folder
-<b>/</b>  <b>Ctrl+F</b>       live filter (@person #tag loc: d:)
+<b>/</b>  <b>Ctrl+F</b>       live filter (@person #tag loc: d: near:)
+<b>g</b>               world map (click a dot / shift+drag a box)
 
 <span alpha=\"60%\">PEOPLE, CLIPBOARD &amp; COMMANDS</span>
 <b>p</b>               name face clusters (4-crop triage)
@@ -124,6 +127,9 @@ pub struct App {
     selection: gtk::MultiSelection,
     grid: gtk::GridView,
     scroller: gtk::ScrolledWindow,
+    /// Swaps the grid for the world map (`g`).
+    stack: gtk::Stack,
+    map: Rc<MapView>,
     preview: Rc<Preview>,
     palette: Rc<Palette>,
     people: Rc<PeopleOverlay>,
@@ -236,8 +242,12 @@ pub fn build(
         .vexpand(true)
         .build();
     let preview = Preview::new();
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
+    stack.add_named(&scroller, Some("grid"));
+    let map = MapView::new(&Theme::load());
+    stack.add_named(&map.root, Some("map"));
     let paned = gtk::Paned::builder()
-        .start_child(&scroller)
+        .start_child(&stack)
         .end_child(&preview.root)
         .resize_start_child(true)
         .resize_end_child(true)
@@ -338,6 +348,8 @@ pub fn build(
         selection,
         grid,
         scroller,
+        stack,
+        map,
         preview,
         palette,
         people,
@@ -384,6 +396,7 @@ pub fn build(
     app.watch_db();
     app.grid.set_factory(Some(&grid::factory(&app)));
     app.connect_signals();
+    app.connect_map();
     app.update_title();
     app.sync();
     app.load_metadata();
@@ -580,6 +593,7 @@ impl App {
     fn load_theme(&self) {
         let theme = Theme::load();
         self.css.load_from_string(&theme.css());
+        self.map.set_theme(&theme);
     }
 
     /// Follow Omarchy theme switches while running.
@@ -743,6 +757,9 @@ impl App {
     /// Fast path: pure cursor navigation skips `visible()`, `store.splice()`, and the item loop.
     fn sync(self: &Rc<Self>) {
         let view_ver = self.session.borrow().view_version();
+        if view_ver != self.last_synced_view.get() && self.map_shown() {
+            self.refresh_map();
+        }
         if view_ver != self.last_synced_view.get() {
             let want = self.session.borrow().visible();
             {
@@ -1023,6 +1040,25 @@ impl App {
         let in_workspace = session.active() != 0;
         // First, so a narrow window never ellipsizes it away.
         let mut hints: Vec<(&str, &str)> = vec![("?", "keys")];
+        if self.map_shown() {
+            hints.extend([
+                ("drag ←↓↑→", "pan"),
+                ("scroll +/-", "zoom"),
+                ("click", "photos at dot"),
+                ("shift+drag", "photos in box"),
+                ("f", "fit"),
+                ("g esc", "grid"),
+            ]);
+            drop(session);
+            let markup: Vec<String> = hints
+                .iter()
+                .map(|(key, what)| format!("<b>{}</b> {what}", glib::markup_escape_text(key)))
+                .collect();
+            self.message.remove_css_class("error");
+            self.message.add_css_class("hints");
+            self.message.set_markup(&markup.join("   "));
+            return;
+        }
         if session.pending_rotations() > 0 {
             hints.push(("ctrl+k", "save rotations"));
         }
@@ -1238,6 +1274,106 @@ impl App {
         }
         self.hovered.set(None);
         self.sync();
+    }
+
+    // ── map view ─────────────────────────────────────────────────────────
+
+    fn connect_map(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.map.connect_hover(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.hover(id);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.map.connect_pick(move |area, count, place| {
+            if let Some(app) = weak.upgrade() {
+                app.pick_area(area, count, &place);
+            }
+        });
+    }
+
+    fn map_shown(&self) -> bool {
+        self.stack.visible_child_name().as_deref() == Some("map")
+    }
+
+    pub(super) fn toggle_map(self: &Rc<Self>) {
+        if self.map_shown() {
+            self.close_map();
+            return;
+        }
+        self.refresh_map();
+        self.stack.set_visible_child_name("map");
+        self.map.root.grab_focus();
+        self.update_hints();
+        if !self.map.has_base_map() {
+            self.say("no base map yet: run `omapicd maps pull` (photo dots work without it)", false);
+        }
+    }
+
+    fn close_map(self: &Rc<Self>) {
+        self.stack.set_visible_child_name("grid");
+        self.hover(None);
+        self.grid.grab_focus();
+        self.scroll_to_selected();
+        self.update_hints();
+    }
+
+    /// Photos of the current view and filter (ignoring its own `near:`/`area:` words) as map dots.
+    fn refresh_map(&self) {
+        let session = self.session.borrow();
+        let ids = session.ids_matching(&session.filter().without_geo());
+        let mut points = Vec::new();
+        for &id in &ids {
+            let Some(meta) = &session.image(id).meta else { continue };
+            let Some((lat, lon)) = meta.coords else { continue };
+            let place = meta.location.split(',').next().unwrap_or("").trim().to_string();
+            points.push(MapPoint { id, lat, lon, place });
+        }
+        let without = ids.len() - points.len();
+        let highlight = session.selected().and_then(|id| session.image(id).meta.as_ref()?.coords);
+        drop(session);
+        self.map.set_points(points, without);
+        self.map.set_highlight(highlight);
+    }
+
+    /// A dot or box on the map was picked: filter to it and show the photos.
+    fn pick_area(self: &Rc<Self>, area: crate::query::GeoArea, count: usize, place: &str) {
+        if count == 0 {
+            self.say("no photos in that area", false);
+            return;
+        }
+        let query = self.session.borrow().filter().with_geo(&area);
+        self.session.borrow_mut().set_filter(query);
+        self.hovered.set(None);
+        self.sync();
+        self.close_map();
+        let what = if count == 1 { "1 photo".to_string() } else { format!("{count} photos") };
+        let near = if place.is_empty() { String::new() } else { format!(" around {place}") };
+        self.say(&format!("{what}{near} · g back to the map · esc clears"), false);
+    }
+
+    /// Keys while the map is shown; `None` lets the normal handler run.
+    fn map_key(self: &Rc<Self>, key: gdk::Key) -> Option<()> {
+        use gdk::Key;
+        match key {
+            Key::g | Key::Escape => self.close_map(),
+            Key::plus | Key::equal | Key::KP_Add => self.map.zoom_by(2.0, None),
+            Key::minus | Key::KP_Subtract => self.map.zoom_by(0.5, None),
+            Key::Left => self.map.pan(-0.2, 0.0),
+            Key::Right => self.map.pan(0.2, 0.0),
+            Key::Up => self.map.pan(0.0, -0.2),
+            Key::Down => self.map.pan(0.0, 0.2),
+            Key::Home | Key::_0 | Key::f => self.map.fit(),
+            Key::Return | Key::KP_Enter => {
+                if !self.map.pick_hovered() {
+                    self.say("hover a dot first (or click it)", false);
+                }
+            }
+            Key::slash | Key::question | Key::F1 | Key::q => return None,
+            _ => {}
+        }
+        Some(())
     }
 
     fn clear_filter(self: &Rc<Self>) {
@@ -1995,6 +2131,9 @@ impl App {
         let panning = self.preview.is_actual_size();
         let digit = key.to_unicode().and_then(|c| c.to_digit(10)).map(|d| d as u8);
 
+        if self.map_shown() && !ctrl && !alt && self.map_key(key).is_some() {
+            return glib::Propagation::Stop;
+        }
         match (key, digit) {
             // ── Alt+ : views & manual reorder ───────────────────────────
             (_, Some(d)) if alt && !ctrl => self.show_workspace(if d == 0 { 10 } else { d }),
@@ -2043,6 +2182,7 @@ impl App {
             (Key::f, _) => {
                 glib::spawn_future_local(commands::run_fix_faces(self.clone()));
             }
+            (Key::g, _) => self.toggle_map(),
             (Key::bracketleft, _) => {
                 glib::spawn_future_local(commands::step_sibling(self.clone(), false));
             }

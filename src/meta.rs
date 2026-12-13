@@ -73,6 +73,8 @@ pub struct ImageMeta {
     pub face_count: usize,
     /// Detected face boxes (when stored with coordinates by `omapicd`).
     pub faces: Vec<FaceBox>,
+    /// GPS position `(lat, lon)` in degrees, when known.
+    pub coords: Option<(f64, f64)>,
 }
 
 impl ImageMeta {
@@ -177,6 +179,7 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
     for chunk in paths.chunks(CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let loc_expr = if has_loc { "COALESCE(location, '')" } else { "''" };
+        let geo_expr = if has_column(&conn, "images", "lat") { "lat, lon" } else { "NULL, NULL" };
         let time_expr = match (has_taken, has_mtime) {
             (true, true) => "COALESCE(taken_at, mtime)",
             (true, false) => "taken_at",
@@ -184,7 +187,7 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
             (false, false) => "NULL",
         };
         let sql = format!(
-            "SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr} FROM images WHERE path IN ({placeholders})"
+            "SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr}, {geo_expr} FROM images WHERE path IN ({placeholders})"
         );
         let Ok(mut stmt) = conn.prepare(&sql) else { return out };
         let path_strs: Vec<String> = chunk.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -195,6 +198,8 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
             ))
         }) else {
             return out;
@@ -202,13 +207,14 @@ pub fn load_for_paths(db_path: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, Ima
 
         let mut id_to_path: HashMap<i64, PathBuf> = HashMap::new();
         for row in rows.flatten() {
-            let (id, path_str, caption, location, mtime) = row;
+            let (id, path_str, caption, location, mtime, lat, lon) = row;
+            let coords = lat.zip(lon);
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
             let location_lower = location.to_lowercase();
             out.insert(
                 path.clone(),
-                ImageMeta { caption, caption_lower, location, location_lower, mtime, ..ImageMeta::default() },
+                ImageMeta { caption, caption_lower, location, location_lower, mtime, coords, ..ImageMeta::default() },
             );
             id_to_path.insert(id, path);
         }
@@ -335,6 +341,7 @@ pub fn load_library(db_path: &Path) -> Result<Vec<(PathBuf, ImageMeta)>, String>
         let loc_expr = if has_column(&conn, "images", "location") { "COALESCE(location, '')" } else { "''" };
         let has_mtime = has_column(&conn, "images", "mtime");
         let has_taken = has_column(&conn, "images", "taken_at");
+        let geo_expr = if has_column(&conn, "images", "lat") { "lat, lon" } else { "NULL, NULL" };
         let time_expr = match (has_taken, has_mtime) {
             (true, true) => "COALESCE(taken_at, mtime)",
             (true, false) => "taken_at",
@@ -346,7 +353,7 @@ pub fn load_library(db_path: &Path) -> Result<Vec<(PathBuf, ImageMeta)>, String>
         } else {
             "ORDER BY path DESC".to_string()
         };
-        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr} FROM images {order_sql}");
+        let sql = format!("SELECT id, path, COALESCE(caption, ''), {loc_expr}, {time_expr}, {geo_expr} FROM images {order_sql}");
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("cannot read index: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -356,18 +363,21 @@ pub fn load_library(db_path: &Path) -> Result<Vec<(PathBuf, ImageMeta)>, String>
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<f64>>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
                 ))
             })
             .map_err(|e| format!("cannot query index: {e}"))?;
         for row in rows.flatten() {
-            let (id, path_str, caption, location, mtime) = row;
+            let (id, path_str, caption, location, mtime, lat, lon) = row;
+            let coords = lat.zip(lon);
             let path = PathBuf::from(path_str);
             let caption_lower = caption.to_lowercase();
             let location_lower = location.to_lowercase();
             let idx = entries.len();
             entries.push((
                 path,
-                ImageMeta { caption, caption_lower, location, location_lower, mtime, ..ImageMeta::default() },
+                ImageMeta { caption, caption_lower, location, location_lower, mtime, coords, ..ImageMeta::default() },
             ));
             id_to_idx.insert(id, idx);
         }

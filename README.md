@@ -68,6 +68,13 @@ Three ideas carry everything:
 - **Fix captions**: press `e` to edit the selected photo's AI caption. Edited
   captions are kept when Stage 2 runs again (`omapicd caption reset PATH…`
   hands them back to the AI).
+- **World map**: press `g` to swap the grid for an offline map of the shown
+  photos (current filter and bin), drawn in the theme's colours. Drag to pan,
+  scroll or `+`/`-` to zoom, `f` to fit. Hover a dot to preview its newest
+  photo, click it (or `Shift`-drag a box) to filter to those photos; the
+  filter gets a `near:LAT/LON/3km` or `area:S/W/N/E` word you can edit and
+  combine like any other. The base map comes from Natural Earth (public
+  domain): run `omapicd maps pull` once (~7 MB).
 - **Share, shell & pipelines**: `Ctrl+C` copies a web-sized `1600px` image
   (~250 KB) to the clipboard, `Ctrl+Shift+C` copies selected file path(s), and
   `Ctrl+E` exports the shown workspace as resized JPEGs (`Ctrl+K` also offers
